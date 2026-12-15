@@ -19,8 +19,11 @@ def run_controlled_provider_server():
         assert schema.get("title")=="ModelAdvice"
         memories=data["memories"]
         if memories:
+            caller=data.get("situation",{}).get("counterpart")
+            action={"contact:a":"Consider accepting the call from Contact A.",
+                    "contact:b":"Decline the meeting call."}.get(caller,"Offer the recorded preference as an option.")
             return {"summary":"Controlled provider found approved evidence.",
-                    "decision_status":"recommend_action","recommended_action":"Offer the recorded preference as an option.",
+                    "decision_status":"recommend_action","recommended_action":action,
                     "reasoning":"The approved memory supports the option; do not execute it automatically.",
                     "cited_memory_ids":[memories[0]["id"]],"uncertainties":["Context may change."],"review_questions":[]}
         return {"summary":"Controlled provider has no approved evidence.",
@@ -73,6 +76,7 @@ def main():
             expect(page.get_by_text("Historical matches: 0 · Approved: 0 · Unapproved: 0")).to_be_visible()
             summary=page.get_by_role("region",name="Final validation result")
             expect(summary.get_by_text("NO",exact=True)).to_be_visible()
+            expect(summary.locator(".result-headline")).to_have_text("Personalized recommendation supported: NO")
             expect(summary.get_by_text("N/A",exact=True)).to_be_visible()
             expect(page.get_by_text("Memories supported by this snapshot",exact=False)).to_be_visible()
             expect(page.get_by_text("Decision confidence: N/A",exact=False)).to_be_visible()
@@ -126,6 +130,7 @@ def main():
             expect(page.get_by_role("button",name="Inspect cited evidence")).to_be_visible()
             expect(summary.get_by_text("YES",exact=True)).to_be_visible()
             expect(summary.locator(".result-value").nth(1)).to_have_text("90.0%")
+            expect(summary.locator(".result-headline")).to_have_text("Offer the recorded preference as an option: YES")
             # Claim-free scenario exercises the same path as the owner's imported JSON.
             page.get_by_role("button",name="Snapshot editor",exact=True).click()
             call={"event_id":"browser-call-a","recording_id":"browser-call-a",
@@ -147,6 +152,7 @@ def main():
             expect(page.get_by_role("heading",name="accept_calls_from_contact: yes")).to_be_visible()
             expect(page.get_by_role("heading",name="Detected situation")).to_be_visible()
             expect(page.get_by_role("heading",name="Why Groq recommends this")).to_be_visible(timeout=15000)
+            expect(summary.locator(".result-headline")).to_have_text("Consider accepting the call from Contact A: YES")
             # Run Contact B with an empty query, and verify the negative assertion.
             call["event_id"]="browser-call-b";call["recording_id"]="browser-call-b"
             call["context"]["counterpart"]="contact:b";call["signals"]["caller_reference"]="contact:b"
@@ -163,6 +169,13 @@ def main():
             expect(page.get_by_role("heading",name="Why Groq recommends this")).to_be_visible(timeout=15000)
             expect(summary.get_by_text("YES",exact=True)).to_be_visible()
             expect(summary.locator(".result-value").nth(1)).not_to_have_text("N/A")
+            expect(summary.locator(".result-headline")).to_have_text("Decline the meeting call: YES")
+            # The action headline must update with the model response; do not
+            # retain a previous caller's action or infer an opposite action from NO.
+            expect(summary.get_by_text("Consider accepting the call from Contact A",exact=False)).to_have_count(0)
+            page.set_viewport_size({"width":390,"height":844})
+            expect(summary.locator(".result-headline")).to_be_visible()
+            expect(summary.get_by_text("Advisory only · Separate authorization required",exact=True)).to_be_visible()
             page.get_by_role("button",name="Disconnect").click()
             expect(page.get_by_role("heading",name="Connect to begin")).to_be_visible()
             assert not errors,errors
