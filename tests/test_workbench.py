@@ -497,6 +497,10 @@ def test_seeded_incoming_call_auto_retrieval_without_claims(monkeypatch,caller,e
         assert conditional["context_scope"]=={"counterpart":caller}
         assert conditional["asserted_polarity"]==expected_polarity
         assert j["model_assistance"]["state"]=="completed"
+        assert j["final_result"]["flag"]=="YES"
+        assert j["final_result"]["evidence_confidence"]==min(x["assertion_confidence"] for x in memories)
+        assert j["final_result"]["decision_confidence"] is None
+        assert j["final_result"]["cited_memory_count"]==2
         assert seen[0]["situation"]["counterpart"]==caller
         assert seen[0]["situation"]["decision_pending"] is True
         assert seen[0]["situation"]["observed_signals"]["call_status"]=="ringing"
@@ -510,6 +514,7 @@ def test_seeded_incoming_call_auto_retrieval_without_claims(monkeypatch,caller,e
         assert retry.status_code==200,retry.text
         assert retry.json()["query"]["mode"]=="situation"
         assert retry.json()["model_assistance"]["state"]=="completed"
+        assert retry.json()["final_result"]==j["final_result"]
         assert seen[1]==seen[0]
 
 def test_situation_conflicting_caller_is_not_assumed(client):
@@ -617,10 +622,14 @@ def test_first_observation_retry_excludes_newly_formed_memory(client,monkeypatch
     assert j["observation_memories"][0]["assertion_confidence"]==pytest.approx(1.95/2.95)
     assert j["observation_memories"][0]["learning_effect"]=="new_projection"
     assert j["model_assistance"]["decision_confidence"] is None
+    assert j["final_result"]["flag"]=="NO"
+    assert j["final_result"]["evidence_confidence"] is None
+    assert j["final_result"]["eligible_approved_memory_count"]==0
     assert seen[0]["memory_basis"]=="pre_observation" and seen[0]["memories"]==[]
     assert seen[0]["situation"]["observed_signals"]["phone_notifications"]=="muted"
     retry=client.post("/v1/workbench/advise-observation",headers=h(),json={"user_id":"demo-persona","event_id":"new-study","include_candidates":True,"allow_external":True}).json()
     assert retry["context"]["memories"]==[] and retry["assessment"]["decision_confidence"] is None
+    assert retry["final_result"]==j["final_result"]
     assert seen[1]==seen[0]
 
 def test_reinforcement_and_retry_keep_prior_confidence(client,monkeypatch):
@@ -699,3 +708,67 @@ def test_overlapping_recording_window_is_not_new_independent_episode(client):
     assert len(j["observation_memories"])==1
     assert j["observation_memories"][0]["new_independent_evidence_count"]==0
     assert j["observation_memories"][0]["assertion_confidence"]==pytest.approx(j["context"]["memories"][0]["assertion_confidence"])
+
+
+def _validation_memory(mid, score, **changes):
+    b={"reference":mid,"status":"active","approval_status":"approved",
+       "scope":"general","sensitivity":"general","context_scope":{},
+       "assertion_confidence":score,"confidence":score}
+    b.update(changes)
+    return b
+
+def _validation_model(ids, decision="recommend_action", state="completed"):
+    return {"state":state,"output":{"decision_status":decision,"cited_memory_ids":ids},
+            "supporting_memories":[{"id":mid} for mid in set(ids)]}
+
+def test_final_validation_uses_weakest_cited_assertion_not_positive_probability():
+    memories=[_validation_memory("a",.91),_validation_memory("b",.87,confidence=.13,asserted_polarity=-1),
+              _validation_memory("unreferenced",.65)]
+    r=wb.final_validation({"memories":memories,"conflicts":[]},_validation_model(["a","b","b"]))
+    assert r["flag"]=="YES" and r["evidence_supported"] is True
+    assert r["evidence_confidence"]==.87 and r["cited_memory_count"]==2
+    assert r["decision_confidence"] is None and r["authorization"]==wb.AUTHORIZATION
+    assert r["requires_action_approval"] is True
+
+@pytest.mark.parametrize("variant,expected_status",[
+    ("empty","insufficient_evidence"),
+    ("candidate","insufficient_evidence"),
+    ("private","insufficient_evidence"),
+    ("unknown_condition","insufficient_evidence"),
+    ("clarification","clarification_required"),
+    ("timeout","model_not_completed"),
+    ("not_requested","model_not_completed"),
+    ("invalid_output","model_not_completed"),
+    ("unverified_citation","invalid_citations"),
+    ("no_citations","invalid_citations"),
+    ("missing_attached_citation","invalid_citations"),
+    ("missing_score","invalid_evidence_confidence"),
+    ("nan","invalid_evidence_confidence"),
+    ("ledger_conflict","review_conflict"),
+    ("caller_conflict","review_conflict"),
+    ("call_status_conflict","review_conflict"),
+])
+def test_final_validation_fails_closed(variant,expected_status):
+    memory=_validation_memory("a",.9)
+    context={"memories":[memory],"conflicts":[]}
+    model=_validation_model(["a"])
+    situation={}
+    if variant=="empty":context["memories"]=[]
+    elif variant=="candidate":memory["approval_status"]="pending"
+    elif variant=="private":memory["scope"]="private"
+    elif variant=="unknown_condition":memory["context_scope"]={"counterpart":"contact:a"}
+    elif variant=="clarification":model["output"]["decision_status"]="request_clarification"
+    elif variant in ("timeout","not_requested","invalid_output"):model["state"]=variant
+    elif variant=="unverified_citation":model=_validation_model(["other"])
+    elif variant=="no_citations":model=_validation_model([])
+    elif variant=="missing_attached_citation":model["supporting_memories"]=[]
+    elif variant=="missing_score":memory.pop("assertion_confidence")
+    elif variant=="nan":memory["assertion_confidence"]=float("nan")
+    elif variant=="ledger_conflict":context["conflicts"]=[{"memory_id":"a"}]
+    elif variant=="caller_conflict":situation={"observed_signals":{"caller_identity_conflict":True}}
+    elif variant=="call_status_conflict":situation={"observed_signals":{"call_status_conflict":True}}
+    result=wb.final_validation(context,model,situation)
+    assert result["flag"]=="NO" and result["evidence_supported"] is False
+    assert result["status"]==expected_status
+    assert result["evidence_confidence"] is None and result["decision_confidence"] is None
+    assert result["authorization"]==wb.AUTHORIZATION

@@ -465,6 +465,52 @@ def local_assessment(context):
             "confidence_source":"ledger", "authorization":AUTHORIZATION,
             "explanation":"Context for human or downstream appraisal only; no execution or permission."}
 
+def final_validation(context, model, situation=None):
+    """Transparent evidence-support indicator, never a calibrated action probability.
+
+    YES requires a completed recommendation with validated approved citations
+    and no flagged conflict. The weakest cited assertion score is reported as
+    an evidence-strength summary, not as P(action is correct).
+    """
+    result = {"flag":"NO","evidence_supported":False,"evidence_confidence":None,
+              "confidence_method":"minimum_cited_assertion_confidence",
+              "decision_confidence":None,"cited_memory_count":0,
+              "authorization":AUTHORIZATION,"requires_action_approval":True}
+    situation = situation or {}
+    approved = {b["reference"]:b for b in context["memories"]
+                if b["status"]=="active" and b["approval_status"]=="approved"
+                and b["scope"]=="general" and b["sensitivity"]=="general"
+                and all(situation.get(k)==v for k,v in b["context_scope"].items())}
+    result["eligible_approved_memory_count"]=len(approved)
+    signals=situation.get("observed_signals",{})
+    if context.get("conflicts") or (isinstance(signals,dict) and
+            (signals.get("caller_identity_conflict") or signals.get("call_status_conflict"))):
+        return {**result,"status":"review_conflict",
+                "reason":"Conflicting evidence or situation signals require clarification."}
+    if not approved:
+        return {**result,"status":"insufficient_evidence",
+                "reason":"No applicable, active and approved memory was available for this recommendation."}
+    if model.get("state")!="completed":
+        return {**result,"status":"model_not_completed",
+                "reason":"Approved context is available, but no validated model recommendation has completed."}
+    output=model.get("output") or {}
+    if output.get("decision_status")!="recommend_action":
+        return {**result,"status":"clarification_required",
+                "reason":"The model requested clarification or abstained instead of recommending an action."}
+    cited=list(dict.fromkeys(output.get("cited_memory_ids") or []))
+    attached={b["id"] for b in model.get("supporting_memories",[])}
+    if not cited or not set(cited)<=set(approved) or set(cited)!=attached:
+        return {**result,"status":"invalid_citations",
+                "reason":"The recommendation lacks valid approved supporting references."}
+    scores=[approved[mid].get("assertion_confidence") for mid in cited]
+    if not all(type(x) in (int,float) and 0.5<=x<=1.0 for x in scores):
+        return {**result,"status":"invalid_evidence_confidence",
+                "reason":"A cited memory lacks a valid ledger assertion confidence."}
+    return {**result,"flag":"YES","evidence_supported":True,
+            "status":"supported_recommendation","evidence_confidence":min(scores),
+            "cited_memory_count":len(cited),
+            "reason":"The model recommended an action with validated approved references. Score is the lowest cited ledger assertion confidence, not action accuracy."}
+
 def advisory(p, question, context, allow_external, situation=None, *, memory_basis="current_ledger"):
     result = {"state":"not_requested", "provider":None}
     if not allow_external:
@@ -714,7 +760,9 @@ def install_workbench(app, store, auth):
                          "decision_context":safe_situation,"situation_terms":sorted(anchors or [])},
                 "memory_basis":"pre_observation",
                 "observation_memories":receipt["memories"],"observation_assessment":local_assessment(receipt),
-                "assessment":local_assessment(context),"model_assistance":model,"correlation_id":request.state.correlation,
+                "assessment":local_assessment(context),"model_assistance":model,
+                "final_result":final_validation(context,model,safe_situation),
+                "correlation_id":request.state.correlation,
                 "authorization":AUTHORIZATION}
 
     @app.post("/v1/workbench/advise-observation")
@@ -734,7 +782,9 @@ def install_workbench(app, store, auth):
             if view is None:
                 raise HTTPException(409,"This observation has no retained pre-observation basis. Use Reasoning & retrieval for current knowledge.")
             context=prior_context(view,p,q,predicates,anchors)
-        return {"event_id":o.event_id,"model_assistance":snapshot_advice(p,o,question,context,True,safe_situation),
+        model=snapshot_advice(p,o,question,context,True,safe_situation)
+        return {"event_id":o.event_id,"model_assistance":model,
+                "final_result":final_validation(context,model,safe_situation),
                 "memory_basis":"pre_observation","context":context,"assessment":local_assessment(context),
                 "query":{"mode":mode,"effective_question":question,"predicates":sorted(predicates or []),
                          "situation":situation,"decision_context":safe_situation,"situation_terms":sorted(anchors or [])},
@@ -768,9 +818,11 @@ def install_workbench(app, store, auth):
         q = Query(user_id=body.user_id,query=body.question,k=body.k,context=body.context,include_candidates=body.include_candidates)
         with store.lock:
             context = retrieve(store,p,q,strict=True)
+        model=advisory(p,body.question,context,body.allow_external,body.context)
         return {"context":context,"assessment":local_assessment(context),
                 "query":{"mode":"custom","effective_question":body.question,"situation":body.context},
-                "model_assistance":advisory(p,body.question,context,body.allow_external,body.context),"authorization":AUTHORIZATION}
+                "model_assistance":model,"final_result":final_validation(context,model,body.context),
+                "authorization":AUTHORIZATION}
 
     @app.post("/v1/workbench/extract")
     def extract(body: ExtractionRequest, p=Depends(auth)):

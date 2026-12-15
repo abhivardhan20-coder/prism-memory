@@ -71,6 +71,9 @@ def main():
             expect(page.get_by_text("Saved and retrieved through the actual memory API.")).to_be_visible(timeout=15000)
             expect(page.get_by_text("Review state: insufficient_evidence")).to_be_visible()
             expect(page.get_by_text("Historical matches: 0 · Approved: 0 · Unapproved: 0")).to_be_visible()
+            summary=page.get_by_role("region",name="Final validation result")
+            expect(summary.get_by_text("NO",exact=True)).to_be_visible()
+            expect(summary.get_by_text("N/A",exact=True)).to_be_visible()
             expect(page.get_by_text("Memories supported by this snapshot",exact=False)).to_be_visible()
             expect(page.get_by_text("Decision confidence: N/A",exact=False)).to_be_visible()
             expect(page.get_by_role("heading",name="browser_test_preference: quiet")).to_have_count(1)
@@ -83,6 +86,8 @@ def main():
             expect(page.get_by_text("Ask the user to confirm the observation.",exact=True)).to_be_visible()
             expect(page.get_by_text("No approved supporting memory is available for this situation.",exact=True)).to_be_visible()
             expect(page.get_by_text("Approved memories supplied: 0 · Cited: 0")).to_be_visible()
+            expect(summary.get_by_text("NO",exact=True)).to_be_visible()
+            expect(summary.get_by_text("N/A",exact=True)).to_be_visible()
             expect(page.get_by_role("heading",name="browser_test_preference: quiet")).to_have_count(1)
             page.get_by_role("button",name="Why? / evidence").first.click()
             expect(page.locator("pre").filter(has_text="source_event_ids").first).to_be_visible()
@@ -119,6 +124,8 @@ def main():
             expect(page.get_by_text("Offer the recorded preference as an option.",exact=True)).to_be_visible()
             expect(page.get_by_text("The approved memory supports the option; do not execute it automatically.",exact=True)).to_be_visible()
             expect(page.get_by_role("button",name="Inspect cited evidence")).to_be_visible()
+            expect(summary.get_by_text("YES",exact=True)).to_be_visible()
+            expect(summary.locator(".result-value").nth(1)).to_have_text("90.0%")
             # Claim-free scenario exercises the same path as the owner's imported JSON.
             page.get_by_role("button",name="Snapshot editor",exact=True).click()
             call={"event_id":"browser-call-a","recording_id":"browser-call-a",
@@ -154,6 +161,8 @@ def main():
             expect(page.get_by_role("heading",name="accept_calls_from_contact: yes")).to_have_count(0)
             expect(page.get_by_text("Assertion confidence · negative assertion",exact=True)).to_be_visible()
             expect(page.get_by_role("heading",name="Why Groq recommends this")).to_be_visible(timeout=15000)
+            expect(summary.get_by_text("YES",exact=True)).to_be_visible()
+            expect(summary.locator(".result-value").nth(1)).not_to_have_text("N/A")
             page.get_by_role("button",name="Disconnect").click()
             expect(page.get_by_role("heading",name="Connect to begin")).to_be_visible()
             assert not errors,errors
