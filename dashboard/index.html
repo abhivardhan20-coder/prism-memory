@@ -110,18 +110,18 @@ function snapshotPage(s){
      N("p",prior.length?a.summary:"No previously available relevant memories. No historical retrieval score or action confidence can be inferred."));
    for(const b of prior)results.append(memoryCard(b,"pre_observation"));
    results.append(N("h3","2 · Memories supported by this snapshot"),
-     N("p",learned.length?"Learning scores describe the updated candidate or belief, not independent prior evidence or confidence in an action.":"This observation did not create or reinforce any structured memory. Existing memories can still support the decision."));
+     N("p",!data.ingested?"Duplicate observation: current memory projection only; no new learning occurred.":learned.length?"Learning scores describe the updated candidate or belief, not independent prior evidence or confidence in an action.":"This observation did not create or reinforce any structured memory. Existing memories can still support the decision."));
    for(const b of learned){
      if(priorIds.has(b.reference||b.id)){
        const updated=N("div",undefined,"memory");
-       updated.append(N("p","Learning update: "+b.statement),N("p","Assertion confidence: "+Number(b.previous_assertion_confidence??prior.find(x=>(x.reference||x.id)===(b.reference||b.id))?.assertion_confidence??b.confidence).toFixed(3)+" → "+Number(b.assertion_confidence??b.confidence).toFixed(3)),
+       updated.append(N("p",(data.ingested?"Learning update: ":"Existing projection: ")+b.statement),N("p","Assertion confidence: "+Number(b.previous_assertion_confidence??prior.find(x=>(x.reference||x.id)===(b.reference||b.id))?.assertion_confidence??b.confidence).toFixed(3)+" → "+Number(b.assertion_confidence??b.confidence).toFixed(3)),
          N("p","New independent episodes: "+(b.new_independent_evidence_count??0)+" · "+b.epistemic_status+" / "+b.approval_status),N("p","The prior memory card above represents the same belief; this is its learning update."));
        const detail=N("pre");updated.append(button("Inspect learning update",()=>{detail.textContent=fmt({basis:"post_observation",memory:b,evidence:b.evidence_summary||[]})}),detail);
        results.append(updated);
      }else results.append(memoryCard(b,"post_observation"));
    }
    results.append(N("h3","3 · Decision and explanation"),modelResult(data.model_assistance,a,prior));
-   if(adviceRequest&&provider.enabled&&data.model_assistance.state!=="completed"&&data.model_assistance.state!=="pending"){
+   if(adviceRequest&&provider.enabled&&["not_requested","unavailable","invalid_output","skipped_duplicate"].includes(data.model_assistance.state)&&data.final_result?.status!=="review_conflict"){
      results.append(button("Retry "+providerName()+" (no memory write)",async()=>{
        if(!external.input.checked)throw Error("Enable "+providerName()+" consent before retrying.");
        await requestAdvice();
@@ -170,6 +170,7 @@ function finalResultCard(data){
  if(pending)box.append(N("p","Waiting for model reasoning."));
  else{
    box.append(N("p",f.reason||"No validated recommendation is available."));
+   if(f.status==="review_conflict")box.append(N("p","Next step: Resolve the conflicting memories or signals before making a recommendation.","result-action"));
    if(yes&&m.output?.recommended_action)box.append(N("p","Suggested action: "+m.output.recommended_action,"result-action"));
    else if(m.state==="completed"&&m.output?.decision_status!=="recommend_action"&&m.output?.recommended_action)box.append(N("p","Next step: "+m.output.recommended_action,"result-action"));
  }
@@ -181,6 +182,12 @@ function modelResult(m,assessment,priorMemories=null){const box=N("div"),name=pr
  const confidenceReason=m.decision_confidence_reason||assessment?.decision_confidence_reason||"Action confidence is not calibrated.";
  box.append(N("p","Decision confidence: N/A — "+confidenceReason));
  if(m.state==="pending"){box.append(status(m.detail));return box}
+ if(m.state==="blocked_conflict"){
+   box.append(N("p","Model generation withheld by the local review gate. No external request was made."),
+              N("h3","Local recommended next step"),N("p",assessment?.recommended_next_step||"Resolve conflicting evidence before deciding."),
+              N("h3","Local decision rationale"),N("p",m.detail||"A known conflict requires clarification."));
+   return box;
+ }
  if(m.fallback_used)box.append(N("p","Backup model used because the primary service was unavailable: "+m.configured_model+". Same evidence and authorization checks apply."));
  if(m.detail)box.append(N("p",(m.http_status?"HTTP "+m.http_status+" — ":"")+m.detail,"status error"));
  if(m.state==="completed"&&m.output){

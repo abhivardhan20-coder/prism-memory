@@ -55,3 +55,45 @@ def test_property_simulation():
         correct[cls]=hits/1000;confident[cls]=errs/1000
     print('Simulation',correct,confident)
     assert min(correct.values())>=.75 and max(confident.values())<=.02
+
+
+def test_true_overlapping_windows_share_an_episode():
+    windows=[obs(0,media_start_s=0),obs(1,media_start_s=10,duration_s=5),
+             obs(2,media_start_s=20)]
+    ep=episodes(windows)
+    assert len(ep)==1 and ep[0]['window_count']==3
+    assert len(ep[0]['evidence'])==1
+    assert confidence(ep[0]['evidence'],False)[0]<=1.67
+
+def test_claim_context_comes_from_contributing_window_not_unrelated_first_window():
+    first=obs(0,context={'counterpart':'contact:a'},claims=[])
+    later=obs(1,context={'counterpart':'contact:b'})
+    ep=episodes([first,later])
+    assert len(ep)==1 and ep[0]['evidence'][0]['context']['counterpart']=='contact:b'
+    other=obs(2,context={'counterpart':'contact:c'})
+    ep=episodes([first,later,other])
+    assert len(ep)==1 and 'counterpart' not in ep[0]['evidence'][0]['context']
+
+def test_different_wall_clock_recordings_do_not_merge():
+    first=obs(0)
+    second=obs(1,recording_start=D+timedelta(days=1),media_start_s=0)
+    assert len(episodes([first,second]))==2
+
+def test_episode_order_respects_timezone_offsets():
+    first=obs(0,recording_id='a',recording_start=datetime.fromisoformat('2026-12-01T10:00:00+05:30'))
+    second=obs(1,recording_id='b',media_start_s=0,recording_start=datetime.fromisoformat('2026-12-01T05:00:00+00:00'))
+    assert [e['event_ids'] for e in episodes([second,first])]==[['e0'],['e1']]
+
+@pytest.mark.parametrize('changes',[
+    {'media_start_s':float('inf')},
+    {'media_start_s':1e100},
+    {'signals':{'reading':float('nan')}},
+    {'claims':[Claim(predicate='bad',value=float('inf'))]},
+])
+def test_observation_rejects_invalid_numeric_values(changes):
+    with pytest.raises(ValueError):obs(**changes)
+
+@pytest.mark.parametrize('payload',[[],{'claims':[None]},{'context':[]},
+    {'claims':[{'predicate':12,'source_class':'user_action'}]}])
+def test_handoff_adapter_rejects_malformed_shapes(payload):
+    with pytest.raises(ValueError):adapt(payload)

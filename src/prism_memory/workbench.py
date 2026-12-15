@@ -396,7 +396,11 @@ def owner_check(p, user):
         raise HTTPException(403, "Owner access required")
 
 def normalize_snapshot(payload, principal):
-    if len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > 32768:
+    try:
+        size=len(json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+    except (TypeError, ValueError, UnicodeError, RecursionError):
+        raise HTTPException(422,"Snapshot must contain finite, valid JSON values.") from None
+    if size > 32768:
         raise HTTPException(413, "Snapshot exceeds 32 KiB")
     unknown = set(payload) - set(Observation.model_fields)
     if unknown or payload.get("channel", "perception") != "perception":
@@ -426,11 +430,16 @@ def preview(o):
             + (["Consent required before ingestion."] if not o.consent else []),
             "authorization": AUTHORIZATION}
 
-def local_assessment(context):
+def decision_conflict(context, situation=None):
+    signals=(situation or {}).get("observed_signals",{})
+    return bool(context.get("conflicts") or (isinstance(signals,dict) and
+                (signals.get("caller_identity_conflict") or signals.get("call_status_conflict"))))
+
+def local_assessment(context, situation=None):
     memories = context["memories"]
     candidates = [b for b in memories if b["status"] != "active" or b["approval_status"] != "approved"]
     approved_count = len(memories)-len(candidates)
-    if context["conflicts"]:
+    if decision_conflict(context,situation):
         outcome = "review_conflict"
     elif not memories:
         outcome = "insufficient_evidence"
@@ -448,6 +457,8 @@ def local_assessment(context):
         )
         if candidates:
             summary += " Candidate or contested findings need review; they are not established facts."
+    if outcome=="review_conflict":
+        summary += " Relevant conflicting evidence or ambiguous signals require review, even when contested memory cards are hidden."
     next_steps = {
         "review_conflict": ("Ask the user to resolve conflicting evidence.", "Conflicting beliefs need clarification before a personalized action can be recommended."),
         "insufficient_evidence": ("Request more relevant evidence.", "No eligible relevant memory supports a personalized action."),
@@ -482,9 +493,7 @@ def final_validation(context, model, situation=None):
                 and b["scope"]=="general" and b["sensitivity"]=="general"
                 and all(situation.get(k)==v for k,v in b["context_scope"].items())}
     result["eligible_approved_memory_count"]=len(approved)
-    signals=situation.get("observed_signals",{})
-    if context.get("conflicts") or (isinstance(signals,dict) and
-            (signals.get("caller_identity_conflict") or signals.get("call_status_conflict"))):
+    if decision_conflict(context,situation):
         return {**result,"status":"review_conflict",
                 "reason":"Conflicting evidence or situation signals require clarification."}
     if not approved:
@@ -520,6 +529,14 @@ def advisory(p, question, context, allow_external, situation=None, *, memory_bas
     if p.user_id != "demo-persona" or not p.owner:
         raise HTTPException(403, "External assistance is limited to the synthetic demo owner")
     situation = situation or {}
+    # Known conflicts are a server-side review gate, not a suggestion the
+    # model can override. Do not export disputed/private context or spend
+    # a provider request simply to restate a deterministic blocker.
+    if decision_conflict(context,situation):
+        return {"state":"blocked_conflict","provider":None,
+                "detail":"Conflicting evidence or situation signals require clarification before a recommendation.",
+                "authorization":AUTHORIZATION,"requires_action_approval":True,
+                "decision_confidence":None}
     allowed = [b for b in context["memories"] if b["approval_status"] == "approved"
                and b["status"] == "active" and b["scope"] == "general" and b["sensitivity"] == "general"
                and all(situation.get(k) == v for k,v in b["context_scope"].items())]
@@ -748,6 +765,12 @@ def install_workbench(app, store, auth):
             context=prior_context(view,p,q,predicates,anchors)
             ingested=store.ingest(o,key,request.state.correlation,capture_prior_basis=True)
             receipt=learning_receipt(store,p,o,situation,prior_rows,prior_episodes)
+            if not ingested:
+                # The receipt is a current projection of an existing event,
+                # not another learning transaction or another independent episode.
+                for b in receipt["memories"]:
+                    b["learning_effect"]="existing_observation_no_write"
+                    b["new_independent_evidence_count"]=0
         # Separate what the current event actually contributed from memories related to a custom question.
         # Never export a private/sensitive snapshot, including an auto-generated question from its claims.
         if not ingested:
@@ -760,7 +783,7 @@ def install_workbench(app, store, auth):
                          "decision_context":safe_situation,"situation_terms":sorted(anchors or [])},
                 "memory_basis":"pre_observation",
                 "observation_memories":receipt["memories"],"observation_assessment":local_assessment(receipt),
-                "assessment":local_assessment(context),"model_assistance":model,
+                "assessment":local_assessment(context,safe_situation),"model_assistance":model,
                 "final_result":final_validation(context,model,safe_situation),
                 "correlation_id":request.state.correlation,
                 "authorization":AUTHORIZATION}
@@ -785,7 +808,7 @@ def install_workbench(app, store, auth):
         model=snapshot_advice(p,o,question,context,True,safe_situation)
         return {"event_id":o.event_id,"model_assistance":model,
                 "final_result":final_validation(context,model,safe_situation),
-                "memory_basis":"pre_observation","context":context,"assessment":local_assessment(context),
+                "memory_basis":"pre_observation","context":context,"assessment":local_assessment(context,safe_situation),
                 "query":{"mode":mode,"effective_question":question,"predicates":sorted(predicates or []),
                          "situation":situation,"decision_context":safe_situation,"situation_terms":sorted(anchors or [])},
                 "authorization":AUTHORIZATION}
@@ -819,7 +842,7 @@ def install_workbench(app, store, auth):
         with store.lock:
             context = retrieve(store,p,q,strict=True)
         model=advisory(p,body.question,context,body.allow_external,body.context)
-        return {"context":context,"assessment":local_assessment(context),
+        return {"context":context,"assessment":local_assessment(context,body.context),
                 "query":{"mode":"custom","effective_question":body.question,"situation":body.context},
                 "model_assistance":model,"final_result":final_validation(context,model,body.context),
                 "authorization":AUTHORIZATION}

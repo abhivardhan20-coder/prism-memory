@@ -3,7 +3,7 @@ import re,sqlite3,time,math
 from collections import defaultdict
 from datetime import datetime,timezone
 from prism_memory.beliefs.engine import project
-from prism_memory.ledger.episodes import episodes
+from prism_memory.ledger.episodes import episodes,canonical
 from prism_memory.inference.engine import infer
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
@@ -66,7 +66,7 @@ def retrieve(store,p,q,*,strict=False,predicates=None,source_event_id=None,situa
     if q.as_of or q.recorded_as_of:
         events=store.get_events(q.user_id,p.scopes,p.sensitivities,q.recorded_as_of);bs,_,_=project(episodes(events),q.as_of)
     else:bs=store.scoped('beliefs',q.user_id,p.scopes,p.sensitivities)
-    allowed=[]
+    allowed=[]; contested=[]
     for b in bs:
         # Current consent / rejection gates also apply to historical views.
         if q.as_of or q.recorded_as_of:
@@ -75,6 +75,11 @@ def retrieve(store,p,q,*,strict=False,predicates=None,source_event_id=None,situa
             if live['approval_status']=='pending' and not p.owner:continue
         if b['memory_type']=='working' and b['valid_from']:
             if (datetime.now(timezone.utc)-datetime.fromisoformat(b['valid_from'])).total_seconds()>7200:continue
+        # Review blockers must not disappear when the owner hides candidate
+        # cards. Use the same authorization, lifecycle and condition gates.
+        if strict and source_event_id is None and p.owner and b['epistemic_status']=='contested' and b['approval_status']!='rejected':
+            if all(ctx.get(k)==v for k,v in b['context_scope'].items()):
+                contested.append(b)
         if b['epistemic_status']=='active' and b['approval_status']=='approved' or q.include_candidates and p.owner and b['epistemic_status'] in ('candidate','contested') and b['approval_status']!='rejected':
             if ctx and any(k in ctx and ctx[k]!=v for k,v in b['context_scope'].items()):continue
             # Workbench decision retrieval (automatic or explicit query) requires
@@ -125,4 +130,30 @@ def retrieve(store,p,q,*,strict=False,predicates=None,source_event_id=None,situa
         b=dict(b);b['exceptions']=[e for e in b['exceptions'] if e['memory_id'] in visible]
         b['reference']=b['id'];b['type']=b['memory_type'];b['status']=b['epistemic_status'];b['evidence_summary']=[{'reference':x['id'],'episode_id':x['episode_id'],'source':x['source_class'],'polarity':x['polarity'],'quality':x['quality'],'observed_at':x['observed_at'],**({'source_event_ids':x['source_event_ids']} if strict and p.owner else {})} for x in ev];out.append(b)
     relevant_ids={d['id'] for d in docs} if strict else None
-    return {'schema_version':'1.0','memories':out,'policies':store.policies(q.user_id,p.scopes),'conflicts':[{'memory_id':b['id'],'predicate':b['predicate']} for b in bs if b['epistemic_status']=='contested' and b['approval_status']!='rejected' and p.owner and (relevant_ids is None or b['id'] in relevant_ids)],'missing_information':[] if out else ['No eligible relevant memory found'],'inferences':infer(out),'authorization':'not_determined_by_memory','latency_ms':(time.perf_counter()-start)*1000,'retrieval_trace':trace}
+    if strict and source_event_id is None:
+        def relevant(b):
+            if predicates is not None and b['predicate'] not in predicates:return False
+            topic=set(workbench_terms(b['predicate']+' '+str(b['value'])))
+            if situation_terms is not None and not topic.intersection(situation_terms):return False
+            tokens=topic.union(workbench_terms(' '.join(b['context_scope'].values())))
+            return predicates is not None or bool(tokens.intersection(query.split()))
+        conflicts=[{'memory_id':b['id'],'predicate':b['predicate'],'kind':'contested_belief'}
+                   for b in contested if relevant(b)]
+        # Opposite assertions of exactly the same structured proposition
+        # can coexist across authorized scopes. Detect them before Top K.
+        # Do not assume arbitrary different values/predicates are exclusive.
+        propositions=defaultdict(list)
+        for d in docs:
+            b=d['belief']
+            if b['epistemic_status']=='active' and b['approval_status']=='approved':
+                propositions[(b['predicate'],canonical(b['value']),b['memory_type'])].append(b)
+        for group in propositions.values():
+            if {b['asserted_polarity'] for b in group}=={-1,1}:
+                conflicts.extend({'memory_id':b['id'],'predicate':b['predicate'],'kind':'opposing_assertions'} for b in group)
+        conflicts=sorted({(c['memory_id'],c['kind']):c for c in conflicts}.values(),
+                         key=lambda c:(c['memory_id'],c['kind']))
+    else:
+        conflicts=[{'memory_id':b['id'],'predicate':b['predicate']} for b in bs
+                   if b['epistemic_status']=='contested' and b['approval_status']!='rejected' and p.owner
+                   and (relevant_ids is None or b['id'] in relevant_ids)]
+    return {'schema_version':'1.0','memories':out,'policies':store.policies(q.user_id,p.scopes),'conflicts':conflicts,'missing_information':[] if out else ['No eligible relevant memory found'],'inferences':infer(out),'authorization':'not_determined_by_memory','latency_ms':(time.perf_counter()-start)*1000,'retrieval_trace':trace}

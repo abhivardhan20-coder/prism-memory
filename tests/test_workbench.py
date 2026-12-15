@@ -584,10 +584,17 @@ def test_custom_snapshot_query_cannot_apply_unknown_contact(monkeypatch,context,
                  json={"snapshot":o,"question":"decline_meeting_calls accept_calls_from_contact","allow_external":True}).json()
         assert j["query"]["mode"]=="custom"
         assert {x["predicate"] for x in j["context"]["memories"]}=={"decline_meeting_calls"}
-        assert {x["predicate"] for x in seen[0]["memories"]}=={"decline_meeting_calls"}
-        assert "counterpart" not in seen[0]["situation"]
-        assert "caller_reference" not in seen[0]["situation"].get("observed_signals",{})
-        assert j["model_assistance"]["state"]=="completed"
+        if context.get("counterpart")=="contact:a" and signals.get("caller_reference")=="contact:b":
+            assert not seen
+            assert j["model_assistance"]["state"]=="blocked_conflict"
+            assert j["assessment"]["review_state"]=="review_conflict"
+            assert j["final_result"]["status"]=="review_conflict"
+            assert j["final_result"]["flag"]=="NO"
+        else:
+            assert {x["predicate"] for x in seen[0]["memories"]}=={"decline_meeting_calls"}
+            assert "counterpart" not in seen[0]["situation"]
+            assert "caller_reference" not in seen[0]["situation"].get("observed_signals",{})
+            assert j["model_assistance"]["state"]=="completed"
 
 @pytest.mark.parametrize("status,action,expected",[
     ("insufficient_evidence","request_clarification","Defer the decision"),
@@ -772,3 +779,80 @@ def test_final_validation_fails_closed(variant,expected_status):
     assert result["status"]==expected_status
     assert result["evidence_confidence"] is None and result["decision_confidence"] is None
     assert result["authorization"]==wb.AUTHORIZATION
+
+
+@pytest.mark.parametrize("include_candidates",[False,True])
+def test_relevant_contested_memory_blocks_advice_even_when_hidden(client,monkeypatch,include_candidates):
+    # One positive and one negative independent action create a contested
+    # belief, while a different approved study memory is also retrievable.
+    for i,polarity in enumerate((1,-1)):
+        o=snapshot(event_id=f"conflict-{i}",recording_id=f"conflict-{i}",activity="studying",
+                   place="library",recording_start=f"2026-12-{10+i}T10:00:00Z",quality=1,
+                   signals={},unavailable={},claims=[{"predicate":"study_notifications","value":"mute",
+                   "source_class":"user_action","polarity":polarity,"quality":1}])
+        response=client.post("/v1/workbench/run",headers=h(key=o["event_id"]),json={"snapshot":o})
+        assert response.status_code==200,response.text
+    text="I prefer a quiet study area."
+    response=client.post("/v1/ingest/message",headers=h(key="study-area"),json={
+        "user_id":"demo-persona","event_id":"study-area","text":text,"occurred_at":"2026-12-12T10:00:00Z",
+        "consent":True,"claims":[{"predicate":"study_area","value":"quiet","memory_type":"preference","quote":text}]})
+    assert response.status_code==200,response.text
+    def unexpected(*a,**kw):raise AssertionError("Known conflict must not call an external provider")
+    monkeypatch.setattr(wb,"selected_provider_json",unexpected)
+    response=client.post("/v1/workbench/reason",headers=h(),json={
+        "user_id":"demo-persona","question":"study_notifications study_area","k":1,
+        "include_candidates":include_candidates,"allow_external":True})
+    assert response.status_code==200,response.text
+    j=response.json()
+    assert any(c["predicate"]=="study_notifications" for c in j["context"]["conflicts"])
+    assert j["assessment"]["review_state"]=="review_conflict"
+    assert j["model_assistance"]["state"]=="blocked_conflict"
+    assert j["final_result"]["flag"]=="NO" and j["final_result"]["evidence_confidence"] is None
+    if not include_candidates:
+        assert all(b["epistemic_status"]!="contested" for b in j["context"]["memories"])
+    # Unrelated queries must not be blocked by a different topic's conflict.
+    result=client.post("/v1/workbench/reason",headers=h(),json={
+        "user_id":"demo-persona","question":"study_area quiet","include_candidates":False})
+    # Lexical overlap in "study" is intentionally conservative. An unrelated
+    # topic with no common terms must never inherit the contested record.
+    unrelated=client.post("/v1/workbench/reason",headers=h(),json={
+        "user_id":"demo-persona","question":"gardening roses","include_candidates":False}).json()
+    assert not unrelated["context"]["conflicts"]
+
+def test_opposite_approved_assertions_across_scopes_are_not_actionable(client,monkeypatch):
+    for i,(scope,polarity) in enumerate((("general",1),("private",-1))):
+        text="Mute notifications." if polarity==1 else "Do not mute notifications."
+        r=client.post("/v1/ingest/message",headers=h(key=f"opposite-{i}"),json={
+            "user_id":"demo-persona","event_id":f"opposite-{i}","text":text,"consent":True,
+            "consent_scope":scope,"occurred_at":"2026-12-12T10:00:00Z",
+            "claims":[{"predicate":"mute_notifications","value":"yes","polarity":polarity,
+                       "memory_type":"preference","quote":text}]})
+        assert r.status_code==200,r.text
+    monkeypatch.setattr(wb,"selected_provider_json",lambda *a,**kw:pytest.fail("Opposing approved memories must stay local"))
+    j=client.post("/v1/workbench/reason",headers=h(),json={
+        "user_id":"demo-persona","question":"mute_notifications","k":1,"allow_external":True}).json()
+    assert j["assessment"]["review_state"]=="review_conflict"
+    assert len([c for c in j["context"]["conflicts"] if c.get("kind")=="opposing_assertions"])==2
+    assert j["model_assistance"]["state"]=="blocked_conflict"
+    assert j["final_result"]["flag"]=="NO"
+
+@pytest.mark.parametrize("field,value",[
+    ("media_start_s",1e100),("media_start_s","Infinity"),
+    ("signals",{"bad":float("nan")}),
+    ("claims",[{"predicate":"bad","source_class":"user_action","value":float("inf")}]),
+])
+def test_malformed_numeric_snapshot_fails_cleanly_without_write(client,field,value):
+    payload={"snapshot":snapshot(**{field:value})}
+    r=client.post("/v1/workbench/run",headers={**h(),"Content-Type":"application/json"},
+                  content=json.dumps(payload))
+    assert r.status_code==422,r.text
+    assert client.get("/v1/beliefs",headers=h()).json()["memories"]==[]
+
+def test_duplicate_receipt_cannot_claim_new_learning(client):
+    body={"snapshot":snapshot(),"include_candidates":True}
+    first=client.post("/v1/workbench/run",headers=h(),json=body).json()
+    assert first["ingested"] and first["observation_memories"][0]["new_independent_evidence_count"]==1
+    second=client.post("/v1/workbench/run",headers=h(),json=body).json()
+    assert not second["ingested"]
+    assert second["observation_memories"][0]["learning_effect"]=="existing_observation_no_write"
+    assert second["observation_memories"][0]["new_independent_evidence_count"]==0
