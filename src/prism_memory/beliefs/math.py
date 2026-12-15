@@ -1,4 +1,5 @@
 from math import exp,log,log2
+from collections import Counter
 from scipy.special import betaln,logsumexp
 import numpy as np
 RELIABILITY={'user_correction':10.,'explicit_user':8.,'user_action':1.,'sensor_context':.5,'ambient_speech':.3,'llm_inferred':0.}
@@ -33,7 +34,10 @@ def compare(y,contexts,attributes=ATTRIBUTES):
     attr=max(groups,key=lambda k:groups[k][0]) if groups else None
     # All levels must recur after an intervening different level (conservative).
     vals=groups[attr][1] if attr else []
-    interleaved=bool(vals) and all(any(vals[i]==v and vals[j]!=v and vals[k]==v for i in range(len(vals)) for j in range(i+1,len(vals)) for k in range(j+1,len(vals))) for v in set(vals))
+    # A level recurs after an intervening different level iff it appears
+    # in two or more separate runs. Equivalent to the old cubic scan.
+    runs=Counter(v for i,v in enumerate(vals) if i==0 or v!=vals[i-1])
+    interleaved=bool(runs) and all(n>=2 for n in runs.values())
     decision='keep'
     if p[1]>=.8: decision='changed'
     elif p[2]>=.8: decision='conditional' if interleaved else 'contested'

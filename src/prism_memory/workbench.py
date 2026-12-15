@@ -234,7 +234,7 @@ def gemini_json(instruction, data, response_schema):
                 raise HTTPException(504, "Gemini transport timed out. Retry Gemini without saving again.") from None
             except httpx.HTTPError:
                 raise HTTPException(502, "Gemini network request failed; check provider connectivity.") from None
-            except (ValueError, KeyError, IndexError, TypeError):
+            except (ValueError, KeyError, IndexError, TypeError, AttributeError, OverflowError):
                 raise HTTPException(502, "Gemini returned incomplete or invalid structured output.") from None
             if retry:
                 time.sleep(1.0 + random.uniform(0.0, 0.5))
@@ -370,7 +370,7 @@ def groq_json(instruction, data, response_schema):
                 raise HTTPException(504,"Groq request timed out; retry model assistance without saving again.") from None
             except httpx.HTTPError:
                 raise HTTPException(502,"Groq network request failed.") from None
-            except (ValueError,KeyError,IndexError,TypeError):
+            except (ValueError,KeyError,IndexError,TypeError,AttributeError,OverflowError):
                 raise HTTPException(502,"Groq returned incomplete or invalid JSON.") from None
             if retry:
                 time.sleep(0.5+random.uniform(0,0.5))
@@ -729,6 +729,13 @@ def learning_receipt(store,p,o,situation,prior_rows,prior_episodes):
         b["new_independent_evidence_count"]=len(independent)
     return receipt
 
+def verify_advice_revision(store,p,revision):
+    # A concurrent erase, approval, correction or policy update invalidates
+    # an in-flight result. Provider processing cannot be undone, but do not
+    # return the stale historical context or its recommendation to the UI.
+    if store.revision(p.user_id)!=revision:
+        raise HTTPException(409,"Memory changed during processing. The observation may already be saved; retry read-only reasoning.")
+
 def install_workbench(app, store, auth):
     @app.get("/v1/workbench/status")
     def status(p=Depends(auth)):
@@ -771,12 +778,14 @@ def install_workbench(app, store, auth):
                 for b in receipt["memories"]:
                     b["learning_effect"]="existing_observation_no_write"
                     b["new_independent_evidence_count"]=0
+            revision=store.revision(o.user_id)
         # Separate what the current event actually contributed from memories related to a custom question.
         # Never export a private/sensitive snapshot, including an auto-generated question from its claims.
         if not ingested:
             model = {"state":"skipped_duplicate","provider":None}
         else:
             model = snapshot_advice(p,o,question,context,body.allow_external,safe_situation)
+        verify_advice_revision(store,p,revision)
         return {"ingested":ingested,"event_id":o.event_id,"preview":preview(o),"context":context,
                 "query":{"mode":mode,"effective_question":question,
                          "predicates":sorted(predicates or []),"situation":situation,
@@ -805,7 +814,9 @@ def install_workbench(app, store, auth):
             if view is None:
                 raise HTTPException(409,"This observation has no retained pre-observation basis. Use Reasoning & retrieval for current knowledge.")
             context=prior_context(view,p,q,predicates,anchors)
+            revision=store.revision(o.user_id)
         model=snapshot_advice(p,o,question,context,True,safe_situation)
+        verify_advice_revision(store,p,revision)
         return {"event_id":o.event_id,"model_assistance":model,
                 "final_result":final_validation(context,model,safe_situation),
                 "memory_basis":"pre_observation","context":context,"assessment":local_assessment(context,safe_situation),
@@ -841,7 +852,9 @@ def install_workbench(app, store, auth):
         q = Query(user_id=body.user_id,query=body.question,k=body.k,context=body.context,include_candidates=body.include_candidates)
         with store.lock:
             context = retrieve(store,p,q,strict=True)
+            revision=store.revision(body.user_id)
         model=advisory(p,body.question,context,body.allow_external,body.context)
+        verify_advice_revision(store,p,revision)
         return {"context":context,"assessment":local_assessment(context,body.context),
                 "query":{"mode":"custom","effective_question":body.question,"situation":body.context},
                 "model_assistance":model,"final_result":final_validation(context,model,body.context),

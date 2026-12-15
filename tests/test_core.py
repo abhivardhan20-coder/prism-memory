@@ -88,7 +88,7 @@ def test_episode_order_respects_timezone_offsets():
     {'media_start_s':float('inf')},
     {'media_start_s':1e100},
     {'signals':{'reading':float('nan')}},
-    {'claims':[Claim(predicate='bad',value=float('inf'))]},
+    {'claims':[{'predicate':'bad','value':float('inf')}]},
 ])
 def test_observation_rejects_invalid_numeric_values(changes):
     with pytest.raises(ValueError):obs(**changes)
@@ -97,3 +97,54 @@ def test_observation_rejects_invalid_numeric_values(changes):
     {'claims':[{'predicate':12,'source_class':'user_action'}]}])
 def test_handoff_adapter_rejects_malformed_shapes(payload):
     with pytest.raises(ValueError):adapt(payload)
+
+
+def test_missing_channel_caps_claim_quality_without_window_quality():
+    o=obs(quality=None,unavailable={'mic':'missing'},
+          claims=[Claim(predicate='meeting_calls',value='decline',source_class='user_action',quality=.99)])
+    e=episodes([o])[0]['evidence'][0]
+    assert e['quality']==pytest.approx(.67)
+    assert confidence([e],False)==pytest.approx((1.67,1,1.67/2.67))
+
+def test_erasing_strong_evidence_does_not_resurrect_suppressed_window():
+    s=Store(':memory:')
+    try:
+        strong=obs(0,claims=[Claim(predicate='habit',value='yes',source_class='user_action',quality=1)])
+        weak=obs(1,claims=[Claim(predicate='habit',value='yes',source_class='sensor_context',quality=1)])
+        unrelated=obs(2,claims=[Claim(predicate='another_habit',value='yes',source_class='user_action',quality=1)])
+        s.batch([strong,weak,unrelated])
+        b=next(b for b in s.scoped('beliefs','u',['general'],['general']) if b['predicate']=='habit')
+        s.erase('u',b)
+        assert {o.event_id for o in s.get_events('u')}=={unrelated.event_id}
+        assert {b['predicate'] for b in s.scoped('beliefs','u',['general'],['general'])}=={'another_habit'}
+        for o in (strong,weak):
+            with pytest.raises(PermissionError):s.ingest(o,'replay-'+o.event_id)
+    finally:s.close()
+
+def test_recorded_cutoff_respects_equivalent_timezone(tmp_path):
+    s=Store(tmp_path/'cutoff.sqlite')
+    try:
+        s.ingest(obs(),'key')
+        with s.lock,s.db:s.db.execute("UPDATE events SET recorded_at=?",('2026-12-01T12:00:00+00:00',))
+        assert len(s.get_events('u',recorded_as_of=datetime.fromisoformat('2026-12-01T17:30:00+05:30')))==1
+        assert s.get_events('u',recorded_as_of=datetime.fromisoformat('2026-12-01T17:29:59+05:30'))==[]
+    finally:s.close()
+
+def test_store_read_waits_for_transaction_lock():
+    from threading import Thread,Event
+    s=Store(':memory:')
+    started=Event();finished=Event();errors=[]
+    def reader():
+        started.set()
+        try:s.scoped('beliefs','u',['general'],['general'])
+        except Exception as exc:errors.append(exc)
+        finally:finished.set()
+    try:
+        with s.lock:
+            thread=Thread(target=reader)
+            thread.start()
+            assert started.wait(2)
+            assert not finished.wait(.05)
+        thread.join(2)
+        assert finished.is_set() and not errors
+    finally:s.close()

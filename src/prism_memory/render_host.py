@@ -17,7 +17,8 @@ def create_render_app():
         'user_id': DEMO_USER, 'role': 'owner', 'scopes': ['general', 'private'],
         'sensitivities': ['general', 'private', 'sensitive'],
     }})
-    # The hosted build is deliberately offline. No outbound model calls.
+    # Disable legacy implicit extraction. The separate workbench provider is
+    # explicitly opted in per synthetic request; no automatic model writes.
     os.environ.pop('LLM_MODEL', None)
     os.environ['API_SPEND_LIMIT_USD'] = '0'
     store = Store(':memory:')
@@ -41,6 +42,10 @@ def create_render_app():
         response.headers['Cache-Control'] = 'no-store'
         response.headers['X-Content-Type-Options'] = 'nosniff'
         response.headers['Referrer-Policy'] = 'no-referrer'
+        response.headers['X-Frame-Options'] = 'DENY'
+        response.headers['Permissions-Policy'] = 'camera=(), microphone=(), geolocation=()'
+        if request.url.path in ('/','/demo'):
+            response.headers['Content-Security-Policy'] = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
         return response
 
     return app

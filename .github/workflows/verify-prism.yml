@@ -1,7 +1,7 @@
 name: Verify PRISM
 on:
   push:
-    branches: [main, release/workbench]
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
@@ -24,3 +24,16 @@ jobs:
         run: pip install playwright
       - name: Browser end-to-end smoke test
         run: python scripts/smoke_workbench.py
+      - name: Reproduce frozen offline diagnostic
+        env:
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+          MKL_NUM_THREADS: '1'
+        run: python -m prism_memory bench --tier offline --split test
+      - name: Archive measured evaluation
+        uses: actions/upload-artifact@v4
+        with:
+          name: prism-offline-diagnostic-${{ github.sha }}
+          path: results/test-offline-*.json
+          if-no-files-found: error
+          retention-days: 30

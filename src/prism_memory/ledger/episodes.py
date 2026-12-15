@@ -39,7 +39,11 @@ def episodes(observations):
             if len({c.polarity for o,c in pairs})>1:continue
             o,c=pairs[0]
             qs=[min(c2.quality,o2.quality) if c2.quality is not None and o2.quality is not None else (c2.quality if c2.quality is not None else o2.quality) for o2,c2 in pairs]
-            q=median([.5 if x is None else x for x in qs]); cov=mean(o2.duration_s/30 for o2,c2 in pairs)
+            # Missing channels cap effective claim quality even if the window
+            # omitted a global quality score but supplied a claim-level score.
+            q=median([min(.67,.5 if x is None else x) if pair[0].unavailable else (.5 if x is None else x)
+                      for pair,x in zip(pairs,qs)])
+            cov=mean(o2.duration_s/30 for o2,c2 in pairs)
             # Attribute the evidence to its actual contributing windows, not
             # the first unrelated window in the episode. Keep only context
             # consistently observed by those windows; ambiguous context is unknown.

@@ -27,6 +27,8 @@ def test_render_demo_reseeds_and_authenticates(monkeypatch):
             assert client.get('/healthz').json()['storage'] == 'ephemeral'
             assert client.get('/').url.path == '/demo'
             assert client.get('/demo').headers['cache-control'] == 'no-store'
+            assert client.get('/demo').headers['x-frame-options']=='DENY'
+            assert "frame-ancestors 'none'" in client.get('/demo').headers['content-security-policy']
             assert TOKEN not in client.get('/demo').text
             assert client.get('/v1/beliefs').status_code == 401
             headers = {'Authorization': f'Bearer {TOKEN}'}

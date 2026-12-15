@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field, ConfigDict, field_validator, model_valida
 MEMORY_TYPES = Literal['episodic','semantic','spatial','preference','behavioural','procedural','routine','relationship','value','world_belief','decision','policy','working']
 SOURCE = Literal['user_correction','explicit_user','user_action','sensor_context','ambient_speech','llm_inferred']
 class Strict(BaseModel):
-    model_config = ConfigDict(extra='forbid')
+    model_config = ConfigDict(extra='forbid',allow_inf_nan=False)
 class Claim(Strict):
     predicate: str = Field(min_length=1,max_length=160)
     value: Any
@@ -17,10 +17,17 @@ class Claim(Strict):
     quality: float | None = Field(default=None,ge=0,le=1)
     quote: str | None = None
     supersede: bool = False
+    @field_validator('value')
+    @classmethod
+    def valid_value(cls,v):
+        try:json.dumps(v,allow_nan=False,ensure_ascii=False).encode('utf-8')
+        except (ValueError,TypeError,UnicodeError,RecursionError):
+            raise ValueError('claim value must contain finite, valid JSON') from None
+        return v
     @field_validator('predicate')
     @classmethod
     def predicate_safe(cls,v):
-        if any(x in v for x in ('\x00','\n','\r')): raise ValueError('invalid predicate')
+        if not v.strip() or any(x in v for x in ('\x00','\n','\r')): raise ValueError('invalid predicate')
         return v
 class Observation(Strict):
     event_id: str = Field(min_length=1,max_length=200)
@@ -65,17 +72,17 @@ class Observation(Strict):
                 if c.source_class in ('explicit_user','user_correction') or c.memory_type=='policy': raise ValueError('perception cannot create authenticated statements or policy')
         return self
 class Message(Strict):
-    user_id: str
-    event_id: str
-    text: str
+    user_id: str = Field(min_length=1,max_length=100)
+    event_id: str = Field(min_length=1,max_length=200)
+    text: str = Field(min_length=1,max_length=16000)
     occurred_at: datetime
-    claims: list[Claim] = Field(default_factory=list)
+    claims: list[Claim] = Field(default_factory=list,max_length=50)
     consent: bool = False
     consent_scope: str = 'general'
     sensitivity: Literal['general','private','sensitive'] = 'general'
 class Query(Strict):
     user_id: str
-    query: str
+    query: str = Field(max_length=4000)
     k: int = Field(default=5,ge=1,le=50)
     as_of: datetime | None = None
     recorded_as_of: datetime | None = None
@@ -87,8 +94,8 @@ class Query(Strict):
         if v is not None and v.tzinfo is None:raise ValueError('timestamp must include timezone')
         return v
 class Feedback(Strict):
-    user_id: str
-    memory_id: str
+    user_id: str = Field(min_length=1,max_length=100)
+    memory_id: str = Field(min_length=1,max_length=200)
     action: Literal['confirm','correct','reject']
     value: Any = None
     event_id: str
