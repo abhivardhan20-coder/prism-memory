@@ -61,7 +61,7 @@ def workbench_terms(text):
             stems.append(word)
     return stems
 
-def retrieve(store,p,q,*,strict=False,predicates=None,source_event_id=None):
+def retrieve(store,p,q,*,strict=False,predicates=None,source_event_id=None,situation_terms=None):
     start=time.perf_counter();ctx=q.context
     if q.as_of or q.recorded_as_of:
         events=store.get_events(q.user_id,p.scopes,p.sensitivities,q.recorded_as_of);bs,_,_=project(episodes(events),q.as_of)
@@ -77,6 +77,8 @@ def retrieve(store,p,q,*,strict=False,predicates=None,source_event_id=None):
             if (datetime.now(timezone.utc)-datetime.fromisoformat(b['valid_from'])).total_seconds()>7200:continue
         if b['epistemic_status']=='active' and b['approval_status']=='approved' or q.include_candidates and p.owner and b['epistemic_status'] in ('candidate','contested') and b['approval_status']!='rejected':
             if ctx and any(k in ctx and ctx[k]!=v for k,v in b['context_scope'].items()):continue
+            # Automatic situation advice must never apply a conditional memory when its condition is unknown.
+            if situation_terms is not None and any(ctx.get(k)!=v for k,v in b['context_scope'].items()):continue
             allowed.append(b)
     # Keep authorization and lifecycle filtering above all relevance filters.
     visible={b['id']:b for b in allowed}
@@ -97,6 +99,9 @@ def retrieve(store,p,q,*,strict=False,predicates=None,source_event_id=None):
         if predicates is None and source_event_id is None:
             tokens=set(query.split())
             docs=[d for d in docs if tokens.intersection(d['text'].split())]
+    if situation_terms is not None:
+        # Match the event topic, not merely a common place, contact or context label.
+        docs=[d for d in docs if set(situation_terms).intersection(workbench_terms(d['belief']['predicate']+' '+str(d['belief']['value'])))]
     if source_event_id is not None:
         ranked=sorted(docs,key=lambda d:(d['belief']['predicate'],d['id']))
         trace={'backend':'source_event_provenance','source_event_id':source_event_id}
@@ -106,7 +111,7 @@ def retrieve(store,p,q,*,strict=False,predicates=None,source_event_id=None):
     else:
         ranked,trace=rank(query,docs,'prism',ctx)
     if strict:
-        trace.update({'query_mode':'source_event' if source_event_id is not None else ('snapshot_predicates' if predicates is not None else 'custom_relevance'),'effective_terms':query.split(),'eligible_matches':len(docs)})
+        trace.update({'query_mode':'source_event' if source_event_id is not None else ('snapshot_predicates' if predicates is not None else ('snapshot_situation' if situation_terms is not None else 'custom_relevance')),'effective_terms':query.split(),'eligible_matches':len(docs),**({'situation_terms':sorted(situation_terms)} if situation_terms is not None else {})})
     out=[]
     for d in ranked[:q.k]:
         b=d['belief'];ev=[]

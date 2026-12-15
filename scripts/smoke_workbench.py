@@ -115,6 +115,24 @@ def main():
             expect(page.get_by_text("Offer the recorded preference as an option.",exact=True)).to_be_visible()
             expect(page.get_by_text("The approved memory supports the option; do not execute it automatically.",exact=True)).to_be_visible()
             expect(page.get_by_role("button",name="Inspect cited evidence")).to_be_visible()
+            # Claim-free scenario exercises the same path as the owner's imported JSON.
+            page.get_by_role("button",name="Snapshot editor",exact=True).click()
+            call={"event_id":"browser-call-a","recording_id":"browser-call-a",
+                  "recording_start":"2027-01-03T10:00:00+05:30","activity":"meeting","place":"office",
+                  "media_start_s":0,"duration_s":30,"quality":0.95,"claims":[],
+                  "context":{"counterpart":"contact:a","call_state":"ringing","call_urgency":"non_urgent"},
+                  "signals":{"incoming_call":True,"caller_reference":"contact:a","call_status":"ringing","call_outcome":None}}
+            page.get_by_label("Import JSON snapshot").set_input_files({"name":"call.json","mimeType":"application/json","buffer":json.dumps(call).encode()})
+            expect(page.get_by_label("Question / retrieval query")).to_have_value("")
+            page.get_by_label("I consent to storing this synthetic observation.").check()
+            page.get_by_label("Allow Groq to process",exact=False).check()
+            page.get_by_role("button",name="Commit & reason").click()
+            expect(page.get_by_text("Saved and retrieved through the actual memory API.")).to_be_visible(timeout=15000)
+            expect(page.get_by_text("This observation did not create or reinforce any structured memory.",exact=False)).to_be_visible()
+            expect(page.get_by_text("Query: incoming call",exact=False)).to_be_visible()
+            expect(page.get_by_role("heading",name="decline_meeting_calls: yes")).to_be_visible()
+            expect(page.get_by_role("heading",name="accept_calls_from_contact: yes")).to_be_visible()
+            expect(page.get_by_role("heading",name="Why Groq recommends this")).to_be_visible(timeout=15000)
             page.get_by_role("button",name="Disconnect").click()
             expect(page.get_by_role("heading",name="Connect to begin")).to_be_visible()
             assert not errors,errors

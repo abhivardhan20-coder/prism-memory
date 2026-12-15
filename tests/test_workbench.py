@@ -142,7 +142,7 @@ def test_two_distinct_snapshots_ignore_seeded_meeting(client):
 
 def test_snapshot_without_claims_never_falls_back_to_demo(client):
     client.post("/v1/workbench/run",json={"snapshot":snapshot(),"include_candidates":True},headers=h(key="prior"))
-    r=client.post("/v1/workbench/run",json={"snapshot":snapshot(event_id="empty",recording_id="empty",claims=[]),"include_candidates":True},headers=h(key="empty"))
+    r=client.post("/v1/workbench/run",json={"snapshot":snapshot(event_id="empty",recording_id="empty",activity="unknown",place="unknown",signals={},unavailable={},claims=[]),"include_candidates":True},headers=h(key="empty"))
     assert r.status_code==200,r.text
     j=r.json()
     assert j["ingested"] and j["observation_memories"]==[] and j["context"]["memories"]==[]
@@ -456,3 +456,78 @@ def test_groq_extraction_uses_json_object_mode(groq_config,monkeypatch):
             return httpx.Response(200,json={"choices":[{"finish_reason":"stop","message":{"content":'{"claims":[]}'}}]})
     monkeypatch.setattr(wb.httpx,"Client",FakeClient)
     assert wb.groq_json("test",{},wb.ExtractionResult.model_json_schema())=={"claims":[]}
+
+
+@pytest.mark.parametrize("caller,expected_polarity", [("contact:a",1),("contact:b",-1)])
+def test_seeded_incoming_call_auto_retrieval_without_claims(monkeypatch,caller,expected_polarity):
+    from prism_memory.render_host import create_render_app
+    token="test-owner-token-"+("x"*40)
+    monkeypatch.setenv("PRISM_DEMO_TOKEN",token)
+    monkeypatch.setenv("PRISM_MODEL_PROVIDER","groq")
+    monkeypatch.setenv("PRISM_GROQ_ENABLED","true")
+    monkeypatch.setenv("GROQ_API_KEY","controlled-test-not-a-real-key")
+    seen=[]
+    def controlled(instruction,data,schema):
+        seen.append(data)
+        return wb.GeminiResult(model_advice("Context retrieved", [x["id"] for x in data["memories"]],
+            "recommend_action", "Review whether to accept or defer the call.", "The applicable call preferences support reviewing the situation."),
+            "openai/gpt-oss-20b","openai/gpt-oss-20b",1)
+    monkeypatch.setattr(wb,"groq_json",controlled)
+    o=snapshot(event_id="incoming-"+caller,recording_id="incoming-"+caller,
+        recording_start="2027-01-03T10:00:00+05:30",claims=[],unavailable={},
+        context={"counterpart":caller,"call_urgency":"non_urgent","call_state":"ringing"},
+        signals={"incoming_call":True,"caller_reference":caller,"call_status":"ringing",
+                 "urgency":"non_urgent","calendar_status":"in_meeting","call_outcome":None})
+    with TestClient(create_render_app()) as c:
+        headers=h(token,"incoming-"+caller)
+        before=c.get("/v1/beliefs",headers=headers).json()["memories"]
+        response=c.post("/v1/workbench/run",headers=headers,json={"snapshot":o,"question":"","allow_external":True})
+        assert response.status_code==200,response.text
+        j=response.json()
+        assert j["query"]["mode"]=="situation"
+        assert j["query"]["situation_terms"]==["call"]
+        assert not j["observation_memories"]
+        memories=j["context"]["memories"]
+        assert {x["predicate"] for x in memories}=={"accept_calls_from_contact","decline_meeting_calls"}
+        conditional=next(x for x in memories if x["predicate"]=="accept_calls_from_contact")
+        assert conditional["context_scope"]=={"counterpart":caller}
+        assert conditional["asserted_polarity"]==expected_polarity
+        assert j["model_assistance"]["state"]=="completed"
+        assert seen[0]["situation"]["counterpart"]==caller
+        assert seen[0]["situation"]["decision_pending"] is True
+        assert seen[0]["situation"]["observed_signals"]["call_status"]=="ringing"
+        assert {x["id"] for x in seen[0]["memories"]}=={x["reference"] for x in memories}
+        assert not any(x["predicate"]=="accept_calls_from_contact" and x["context"].get("counterpart")!=caller for x in seen[0]["memories"])
+        # Compare epistemic state and evidence IDs rather than projection timestamps.
+        after=c.get("/v1/beliefs",headers=headers).json()["memories"]
+        fingerprint=lambda rows:{x["id"]:(x["alpha"],x["beta"],x["evidence_ids"],x["approval_status"]) for x in rows}
+        assert fingerprint(before)==fingerprint(after)
+        retry=c.post("/v1/workbench/advise-observation",headers=headers,json={"user_id":"demo-persona","event_id":o["event_id"],"allow_external":True})
+        assert retry.status_code==200,retry.text
+        assert retry.json()["query"]["mode"]=="situation"
+        assert retry.json()["model_assistance"]["state"]=="completed"
+        assert seen[1]==seen[0]
+
+def test_situation_conflicting_caller_is_not_assumed(client):
+    from prism_memory.ingest.worklet1_adapter import adapt
+    o=adapt(snapshot(claims=[],unavailable={},context={"counterpart":"contact:a"},
+                      signals={"incoming_call":True,"caller_reference":"contact:b"}))
+    question,mode,predicates,anchors,context,safe=wb.snapshot_query(o,"")
+    assert mode=="situation" and anchors=={"call"}
+    assert "counterpart" not in context and "counterpart" not in safe
+    assert safe["observed_signals"]["caller_identity_conflict"] is True
+    assert "caller_reference" not in safe["observed_signals"]
+
+def test_generic_claim_free_activity_retrieves_prior_not_unrelated(client):
+    for key,predicate in (("study","studies_in_quiet_library"),("plant","plant_care")):
+        statement="I "+predicate
+        response=client.post("/v1/ingest/message",headers=h(key=key),
+            json={"user_id":"demo-persona","event_id":key,"text":statement,
+                  "occurred_at":"2026-12-10T12:00:00Z","consent":True,
+                  "claims":[{"predicate":predicate,"value":"yes","quote":statement,"memory_type":"behavioural"}]})
+        assert response.status_code==200,response.text
+    response=client.post("/v1/workbench/run",headers=h(key="situational"),
+        json={"snapshot":snapshot(event_id="study-now",recording_id="study-now",claims=[],
+              activity="studying",place="library",signals={},unavailable={})})
+    assert response.status_code==200,response.text
+    assert {x["predicate"] for x in response.json()["context"]["memories"]}=={"studies_in_quiet_library"}
