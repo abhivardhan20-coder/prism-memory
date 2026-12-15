@@ -8,12 +8,66 @@ from prism_memory.beliefs.engine import project
 
 def now():return datetime.now(timezone.utc).isoformat()
 def encode(x):return canonical(x)
+
+def apply_approval(b, approved):
+    if approved is not None and b['epistemic_status'] not in ('retracted','expired','superseded'):
+        b['approval_status']='approved' if approved else 'rejected'
+        if approved and b['epistemic_status']=='candidate':
+            b['epistemic_status']='active'
+
+class PriorObservationView:
+    """Read-only projection of events preceding an observation in ledger insertion order.
+
+    Reconstruct instead of storing duplicate memory text or evidence. Frozen
+    approval flags cannot be retroactively promoted by a later review.
+    """
+    def __init__(self, store, user, scopes, sensitivities, rows, approvals):
+        self.store=store; self.user=user
+        obs=[Observation.model_validate_json(r['payload']) for r in rows]
+        recorded={r['event_id']:r['recorded_at'] for r in rows}
+        eps=episodes(obs); bs,_,_=project(eps)
+        evidence={e['id']:e for ep in eps for e in ep['evidence']}
+        self.data={'episodes':{e['id']:e for e in eps},'evidence':evidence,'beliefs':{}}
+        for b in bs:
+            b['recorded_at']=max((recorded[eid] for eid in b['evidence_ids']
+                for eid in evidence[eid]['source_event_ids']),default=None)
+            apply_approval(b,approvals.get(b['id']))
+            # A historical snapshot must not revive a presently rejected,
+            # erased, retracted, expired, or superseded belief. The live
+            # memory is only a validity gate; never take its updated scores.
+            live=store.lookup('beliefs',b['id'],user,scopes,sensitivities)
+            if not live or live['approval_status']=='rejected' or live['epistemic_status'] in ('retracted','expired','superseded'):
+                continue
+            if b['epistemic_status']=='active' and b['approval_status']=='approved' and (
+                    live['epistemic_status']!='active' or live['approval_status']!='approved'):
+                continue
+            if live.get('asserted_polarity')!=b.get('asserted_polarity') or live.get('context_scope')!=b.get('context_scope'):
+                continue
+            self.data['beliefs'][b['id']]=b
+
+    def scoped(self, table, user, scopes, sensitivities):
+        if user!=self.user:return []
+        return [x for x in self.data[table].values()
+                if x.get('scope',x.get('consent_scope')) in scopes and x.get('sensitivity') in sensitivities]
+
+    def lookup(self, table, id, user, scopes, sensitivities):
+        x=self.data[table].get(id)
+        if x and user==self.user and x.get('scope',x.get('consent_scope')) in scopes and x.get('sensitivity') in sensitivities:
+            return x
+        return None
+
+    def policies(self,user,scopes):
+        # Policy is deliberately a separate current authority, not a frozen belief.
+        return self.store.policies(user,scopes)
+
 class Store:
     def __init__(self,path):
         self.path=str(path);self.lock=threading.RLock();self.db=sqlite3.connect(self.path,check_same_thread=False);self.db.row_factory=sqlite3.Row
         self.db.executescript('''PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;
         CREATE TABLE IF NOT EXISTS events(user_id TEXT,event_id TEXT,scope TEXT,sensitivity TEXT,recorded_at TEXT,payload TEXT,PRIMARY KEY(user_id,event_id));
         CREATE TABLE IF NOT EXISTS idempotency(user_id TEXT,key TEXT,hash TEXT,PRIMARY KEY(user_id,key));
+        CREATE TABLE IF NOT EXISTS workbench_prior_basis(user_id TEXT,event_id TEXT,approvals TEXT NOT NULL,
+            PRIMARY KEY(user_id,event_id), FOREIGN KEY(user_id,event_id) REFERENCES events(user_id,event_id) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS episodes(id TEXT PRIMARY KEY,user_id TEXT,scope TEXT,sensitivity TEXT,payload TEXT);
         CREATE TABLE IF NOT EXISTS evidence(id TEXT PRIMARY KEY,user_id TEXT,scope TEXT,sensitivity TEXT,payload TEXT);
         CREATE TABLE IF NOT EXISTS beliefs(id TEXT PRIMARY KEY,user_id TEXT,scope TEXT,sensitivity TEXT,status TEXT,approval TEXT,payload TEXT);
@@ -43,12 +97,36 @@ class Store:
         self.db.execute('INSERT INTO idempotency VALUES(?,?,?)',(o.user_id,key,h))
         if existing:return False
         self.db.execute('INSERT INTO events VALUES(?,?,?,?,?,?)',(o.user_id,o.event_id,o.consent_scope,o.sensitivity,now(),payload));return True
-    def ingest(self,obs,key,correlation='local'):
+    def ingest(self,obs,key,correlation='local',*,capture_prior_basis=False):
         if not obs.consent:raise PermissionError('consent required')
         with self.lock,self.db:
+            # Store only approval metadata, in the same transaction as the event.
+            # The immutable event's rowid defines the exclusive prior cutoff.
+            approvals={r['id']:bool(r['approved']) for r in self.db.execute(
+                'SELECT id,approved FROM approvals WHERE user_id=?',(obs.user_id,))} if capture_prior_basis else None
             changed=self._write(obs,key)
-            if changed:self.rebuild(obs.user_id);self.log(obs.user_id,correlation,'INGEST',{'event_id':obs.event_id})
+            if changed:
+                if capture_prior_basis:
+                    self.db.execute('INSERT INTO workbench_prior_basis VALUES(?,?,?)',
+                                    (obs.user_id,obs.event_id,encode(approvals)))
+                self.rebuild(obs.user_id);self.log(obs.user_id,correlation,'INGEST',{'event_id':obs.event_id})
         return changed
+
+    def prior_observation_view(self,user,event_id,scopes,sensitivities):
+        """Return a bounded, authorized prior projection, or None if no basis exists."""
+        with self.lock:
+            target=self.db.execute('SELECT rowid,scope,sensitivity FROM events WHERE user_id=? AND event_id=?',
+                                   (user,event_id)).fetchone()
+            if not target or target['scope'] not in scopes or target['sensitivity'] not in sensitivities:
+                return None
+            basis=self.db.execute('SELECT approvals FROM workbench_prior_basis WHERE user_id=? AND event_id=?',
+                                  (user,event_id)).fetchone()
+            if not basis:return None
+            if not scopes or not sensitivities:return None
+            sql=('SELECT event_id,recorded_at,payload FROM events WHERE user_id=? AND rowid<? AND scope IN ('+
+                 ','.join('?' for _ in scopes)+') AND sensitivity IN ('+','.join('?' for _ in sensitivities)+') ORDER BY rowid')
+            rows=self.db.execute(sql,[user,target['rowid'],*scopes,*sensitivities]).fetchall()
+            return PriorObservationView(self,user,scopes,sensitivities,rows,json.loads(basis['approvals']))
     def batch(self,observations):
         users=set()
         with self.lock,self.db:
@@ -75,9 +153,7 @@ class Store:
         for b in bs:
             times=[timestamps[eid] for e in b['evidence_ids'] for eid in evmap[e]['source_event_ids'] if eid in timestamps];b['recorded_at']=max(times,default=None)
             appr=self.db.execute('SELECT approved FROM approvals WHERE user_id=? AND id=?',(user,b['id'])).fetchone()
-            if appr and b['epistemic_status'] not in ('retracted','expired','superseded'):
-                b['approval_status']='approved' if appr[0] else 'rejected'
-                if appr[0] and b['epistemic_status']=='candidate':b['epistemic_status']='active'
+            apply_approval(b,bool(appr[0]) if appr else None)
             self.db.execute('INSERT INTO beliefs VALUES(?,?,?,?,?,?,?)',(b['id'],user,b['scope'],b['sensitivity'],b['epistemic_status'],b['approval_status'],encode(b)))
             self.db.execute('INSERT INTO search VALUES(?,?,?,?,?)',(b['id'],user,b['scope'],b['sensitivity'],b['statement']+' '+encode(b['context_scope'])))
             self.db.execute('INSERT INTO outbox VALUES(?,?,?)',(b['id'],user,'upsert'))
@@ -102,6 +178,9 @@ class Store:
                 self.db.execute('INSERT OR IGNORE INTO erased_events VALUES(?,?)',(user,digest(eid)))
                 self.db.execute('DELETE FROM events WHERE user_id=? AND event_id=?',(user,eid))
             # Hash-only idempotency records are intentionally retained to block replays. No content is stored there.
+            # Purge historical approval snapshots on erasure; fail closed for
+            # outstanding observation retries rather than reconstruct erased context.
+            self.db.execute('DELETE FROM workbench_prior_basis WHERE user_id=?',(user,))
             self.db.execute('DELETE FROM audit WHERE user_id=?',(user,));self.db.execute('DELETE FROM approvals WHERE user_id=? AND id=?',(user,b['id']));self.db.execute('INSERT OR IGNORE INTO tombstones VALUES(?,?,?)',(user,b['id'],now()));self.rebuild(user)
         self.db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
     def policy_put(self,p):

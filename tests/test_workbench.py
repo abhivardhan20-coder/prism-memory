@@ -39,8 +39,12 @@ def test_preview_no_write_and_commit(client):
     r=client.post("/v1/workbench/run",json=body,headers=h())
     assert r.status_code==200,r.text
     j=r.json()
-    assert j["ingested"] and j["context"]["memories"]
-    assert j["assessment"]["review_state"]=="review_candidates"
+    assert j["ingested"] and not j["context"]["memories"]
+    assert j["observation_memories"]
+    assert j["assessment"]["review_state"]=="insufficient_evidence"
+    assert j["observation_assessment"]["review_state"]=="review_candidates"
+    assert j["memory_basis"]=="pre_observation"
+    assert j["assessment"]["decision_confidence"] is None
     assert j["authorization"]==wb.AUTHORIZATION
     assert j["model_assistance"]["state"]=="not_requested"
     r=client.post("/v1/workbench/run",json=body,headers=h())
@@ -121,10 +125,11 @@ def test_two_distinct_snapshots_ignore_seeded_meeting(client):
     assert r.status_code==200,r.text
     data=r.json()
     expected={c["predicate"] for c in library["claims"]}
-    assert {b["predicate"] for b in data["context"]["memories"]} == expected
+    assert data["context"]["memories"] == []
     assert {b["predicate"] for b in data["observation_memories"]} == expected
     assert "decline_meeting_calls" not in data["assessment"]["summary"]
-    assert data["assessment"]["review_state"]=="review_candidates"
+    assert data["assessment"]["review_state"]=="insufficient_evidence"
+    assert data["observation_assessment"]["review_state"]=="review_candidates"
     assert all(any("library" in e["source_event_ids"] for e in b["evidence_summary"]) for b in data["observation_memories"])
     # A custom question may intentionally retrieve older evidence, but cannot replace this event's receipt.
     custom=client.post("/v1/workbench/run",json={**body,"question":"decline_meeting_calls"},headers=h(key="library"))
@@ -595,3 +600,82 @@ def test_negative_assertion_summary_uses_assertion_confidence():
        "confidence":0.13,"assertion_confidence":0.87,"evidence_summary":[{}],"reference":"negative"}
     a=wb.local_assessment({"memories":[b],"conflicts":[]})
     assert "assertion confidence 0.870" in a["summary"]
+
+
+def test_first_observation_retry_excludes_newly_formed_memory(client,monkeypatch):
+    seen=[]
+    def controlled(instruction,data,schema):
+        seen.append(data)
+        return model_advice()
+    monkeypatch.setattr(wb,"gemini_json",controlled)
+    o=snapshot(event_id="new-study",recording_id="new-study",activity="studying",place="library",
+               unavailable={},signals={"device_focus_mode":"enabled","phone_notifications":"muted"},
+               claims=[{"predicate":"mutes_notifications_while_studying","value":"yes","source_class":"user_action","quality":0.95}])
+    j=client.post("/v1/workbench/run",headers=h(key="new-study"),json={"snapshot":o,"include_candidates":True,"allow_external":True}).json()
+    assert j["assessment"]["approved_memory_count"]==0
+    assert j["context"]["memories"]==[]
+    assert j["observation_memories"][0]["assertion_confidence"]==pytest.approx(1.95/2.95)
+    assert j["observation_memories"][0]["learning_effect"]=="new_projection"
+    assert j["model_assistance"]["decision_confidence"] is None
+    assert seen[0]["memory_basis"]=="pre_observation" and seen[0]["memories"]==[]
+    assert seen[0]["situation"]["observed_signals"]["phone_notifications"]=="muted"
+    retry=client.post("/v1/workbench/advise-observation",headers=h(),json={"user_id":"demo-persona","event_id":"new-study","include_candidates":True,"allow_external":True}).json()
+    assert retry["context"]["memories"]==[] and retry["assessment"]["decision_confidence"] is None
+    assert seen[1]==seen[0]
+
+def test_reinforcement_and_retry_keep_prior_confidence(client,monkeypatch):
+    seen=[]
+    def controlled(instruction,data,schema):
+        seen.append(data)
+        return model_advice()
+    monkeypatch.setattr(wb,"gemini_json",controlled)
+    # Independent episodes on separate days. Third observation promotes the
+    # belief, but cannot retroactively become approved historical evidence.
+    for i in range(3):
+        event=f"independent-{i}"
+        o=snapshot(event_id=event,recording_id=event,recording_start=f"2026-12-{10+i:02d}T10:00:00Z",
+                   unavailable={},signals={},claims=[{"predicate":"study_habit","value":"yes","source_class":"user_action","quality":1}],quality=1)
+        r=client.post("/v1/workbench/run",headers=h(key=event),json={"snapshot":o,"include_candidates":True,"allow_external":True})
+        assert r.status_code==200,r.text
+    j=r.json()
+    prior=j["context"]["memories"][0];learned=j["observation_memories"][0]
+    assert prior["epistemic_status"]=="candidate" and learned["epistemic_status"]=="active"
+    assert prior["confidence"]<learned["confidence"]
+    assert learned["previous_assertion_confidence"]==prior["assertion_confidence"]
+    assert learned["new_independent_evidence_count"]==1
+    assert seen[-1]["memories"]==[]
+    retry=client.post("/v1/workbench/advise-observation",headers=h(),json={"user_id":"demo-persona","event_id":"independent-2","include_candidates":True,"allow_external":True}).json()
+    assert retry["context"]["memories"][0]["confidence"]==prior["confidence"]
+    assert retry["context"]["memories"][0]["epistemic_status"]=="candidate"
+    assert seen[-1]["memories"]==[]
+
+def test_prior_view_ignores_later_new_memory(client,monkeypatch):
+    monkeypatch.setattr(wb,"gemini_json",lambda *a:model_advice())
+    o=snapshot(event_id="before-statement",recording_id="before-statement",claims=[],unavailable={},activity="studying",place="library")
+    first=client.post("/v1/workbench/run",headers=h(key="before-statement"),json={"snapshot":o,"question":"morning_drink"}).json()
+    assert first["context"]["memories"]==[]
+    text="I prefer tea."
+    r=client.post("/v1/ingest/message",headers=h(key="later-statement"),json={"user_id":"demo-persona","event_id":"later-statement","text":text,"occurred_at":"2026-12-01T10:00:00Z","consent":True,"claims":[{"predicate":"morning_drink","value":"tea","quote":text,"memory_type":"preference"}]})
+    assert r.status_code==200,r.text
+    retry=client.post("/v1/workbench/advise-observation",headers=h(),json={"user_id":"demo-persona","event_id":"before-statement","question":"morning_drink","allow_external":True}).json()
+    assert retry["context"]["memories"]==[]
+    current=client.post("/v1/workbench/reason",headers=h(),json={"user_id":"demo-persona","question":"morning_drink"}).json()
+    assert len(current["context"]["memories"])==1
+
+def test_prior_approval_override_and_erasure_safety():
+    from prism_memory.ingest.worklet1_adapter import adapt
+    store=Store(":memory:")
+    try:
+        first=adapt(snapshot(event_id="prior",recording_id="prior",unavailable={}))
+        assert store.ingest(first,"prior",capture_prior_basis=True)
+        belief=store.scoped("beliefs","demo-persona",["general"],["general"])[0]
+        store.approve("demo-persona",belief["id"],True)
+        second=adapt(snapshot(event_id="current",recording_id="current",claims=[],unavailable={}))
+        assert store.ingest(second,"current",capture_prior_basis=True)
+        view=store.prior_observation_view("demo-persona","current",["general"],["general"])
+        assert view.scoped("beliefs","demo-persona",["general"],["general"])[0]["approval_status"]=="approved"
+        store.approve("demo-persona",belief["id"],False)
+        assert store.prior_observation_view("demo-persona","current",["general"],["general"]).scoped("beliefs","demo-persona",["general"],["general"])==[]
+        store.erase("demo-persona",belief)
+        assert store.prior_observation_view("demo-persona","current",["general"],["general"]) is None
+    finally:store.close()
