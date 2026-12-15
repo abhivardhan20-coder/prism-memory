@@ -127,6 +127,8 @@ def main():
                   "context":{"counterpart":"contact:a","call_state":"ringing","call_urgency":"non_urgent"},
                   "signals":{"incoming_call":True,"caller_reference":"contact:a","call_status":"ringing","call_outcome":None}}
             page.get_by_label("Import JSON snapshot").set_input_files({"name":"call.json","mimeType":"application/json","buffer":json.dumps(call).encode()})
+            expect(page.get_by_label("Event ID",exact=True)).to_have_value("browser-call-a")
+            expect(page.get_by_text("Snapshot imported. Review fields and give consent.")).to_be_visible()
             expect(page.get_by_label("Question / retrieval query")).to_have_value("")
             page.get_by_label("I consent to storing this synthetic observation.").check()
             page.get_by_label("Allow Groq to process",exact=False).check()
@@ -142,6 +144,8 @@ def main():
             call["event_id"]="browser-call-b";call["recording_id"]="browser-call-b"
             call["context"]["counterpart"]="contact:b";call["signals"]["caller_reference"]="contact:b"
             page.get_by_label("Import JSON snapshot").set_input_files({"name":"call-b.json","mimeType":"application/json","buffer":json.dumps(call).encode()})
+            expect(page.get_by_label("Event ID",exact=True)).to_have_value("browser-call-b")
+            expect(page.get_by_text("Snapshot imported. Review fields and give consent.")).to_be_visible()
             expect(page.get_by_label("Question / retrieval query")).to_have_value("")
             page.get_by_label("I consent to storing this synthetic observation.").check()
             page.get_by_label("Allow Groq to process",exact=False).check()

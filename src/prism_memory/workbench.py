@@ -644,21 +644,26 @@ def prior_context(view, p, q, predicates, anchors):
     result["retrieval_trace"]["memory_basis"]="pre_observation"
     return result
 
-def learning_receipt(store,p,o,situation,prior_rows):
+def learning_receipt(store,p,o,situation,prior_rows,prior_episodes):
     q=Query(user_id=o.user_id,query="",k=50,context=situation,include_candidates=True)
     receipt=retrieve(store,p,q,strict=True,source_event_id=o.event_id)
     # An updated belief may be shown next to its prior confidence, but is not
     # a second independent historical match. Compare the immutable pre-write
     # projection, not an already-updated copy.
     prior_by_id={b["id"]:b for b in prior_rows}
+    prior_event_ids={eid for ep in prior_episodes for eid in ep["event_ids"]}
+    current_episodes={ep["id"]:ep for ep in store.scoped("episodes",o.user_id,p.scopes,p.sensitivities)}
     for b in receipt["memories"]:
         old=prior_by_id.get(b["id"])
         b["learning_effect"]="updated_existing" if old else "new_projection"
         b["previous_assertion_confidence"]=old.get("assertion_confidence",old["confidence"]) if old else None
-        if old:
-            b["new_independent_evidence_count"]=len(set(b["evidence_ids"])-set(old["evidence_ids"]))
-        else:
-            b["new_independent_evidence_count"]=len(b["evidence_ids"])
+        # Reprojecting an existing episode can generate different IDs. It must
+        # never be described as a new independent observation.
+        current_sources={e["episode_id"] for e in b["evidence_summary"]
+                         if o.event_id in e.get("source_event_ids",[])}
+        independent={eid for eid in current_sources if eid in current_episodes
+                     and not prior_event_ids.intersection(current_episodes[eid]["event_ids"])}
+        b["new_independent_evidence_count"]=len(independent)
     return receipt
 
 def install_workbench(app, store, auth):
@@ -693,9 +698,10 @@ def install_workbench(app, store, auth):
             if view is None:
                 raise HTTPException(409,"This observation has no retained pre-observation basis. Use Reasoning & retrieval for current knowledge.")
             prior_rows=view.scoped("beliefs",o.user_id,p.scopes,p.sensitivities)
+            prior_episodes=view.scoped("episodes",o.user_id,p.scopes,p.sensitivities)
             context=prior_context(view,p,q,predicates,anchors)
             ingested=store.ingest(o,key,request.state.correlation,capture_prior_basis=True)
-            receipt=learning_receipt(store,p,o,situation,prior_rows)
+            receipt=learning_receipt(store,p,o,situation,prior_rows,prior_episodes)
         # Separate what the current event actually contributed from memories related to a custom question.
         # Never export a private/sensitive snapshot, including an auto-generated question from its claims.
         if not ingested:

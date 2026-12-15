@@ -106,18 +106,19 @@ function snapshotPage(s){
    results.append(N("h3","1 · Existing memory retrieval (before observation)"),
      N("p","Historical matches: "+prior.length+" · Approved: "+(a.approved_memory_count??0)+" · Unapproved: "+(a.candidate_memory_count??0),"tag"),
      N("p",prior.length?a.summary:"No previously available relevant memories. No historical retrieval score or action confidence can be inferred."));
-   for(const b of prior)results.append(memoryCard(b));
+   for(const b of prior)results.append(memoryCard(b,"pre_observation"));
    results.append(N("h3","2 · Memories supported by this snapshot"),
      N("p",learned.length?"Learning scores describe the updated candidate or belief, not independent prior evidence or confidence in an action.":"This observation did not create or reinforce any structured memory. Existing memories can still support the decision."));
    for(const b of learned){
      if(priorIds.has(b.reference||b.id)){
        const updated=N("div",undefined,"memory");
        updated.append(N("p","Learning update: "+b.statement),N("p","Assertion confidence: "+Number(b.previous_assertion_confidence??prior.find(x=>(x.reference||x.id)===(b.reference||b.id))?.assertion_confidence??b.confidence).toFixed(3)+" → "+Number(b.assertion_confidence??b.confidence).toFixed(3)),
-         N("p","New evidence IDs: "+(b.new_independent_evidence_count??0)+" · "+b.epistemic_status+" / "+b.approval_status),N("p","The prior memory card above represents the same belief; this is its learning update."));
+         N("p","New independent episodes: "+(b.new_independent_evidence_count??0)+" · "+b.epistemic_status+" / "+b.approval_status),N("p","The prior memory card above represents the same belief; this is its learning update."));
+       const detail=N("pre");updated.append(button("Inspect learning update",()=>{detail.textContent=fmt({basis:"post_observation",memory:b,evidence:b.evidence_summary||[]})}),detail);
        results.append(updated);
-     }else results.append(memoryCard(b));
+     }else results.append(memoryCard(b,"post_observation"));
    }
-   results.append(N("h3","3 · Decision and explanation"),modelResult(data.model_assistance,a));
+   results.append(N("h3","3 · Decision and explanation"),modelResult(data.model_assistance,a,prior));
    if(adviceRequest&&provider.enabled&&data.model_assistance.state!=="completed"&&data.model_assistance.state!=="pending"){
      results.append(button("Retry "+providerName()+" (no memory write)",async()=>{
        if(!external.input.checked)throw Error("Enable "+providerName()+" consent before retrying.");
@@ -142,10 +143,20 @@ function snapshotPage(s){
    }finally{adviceBusy=false}
  }
  editor.append(N("p","Edit every provisional field or import JSON. IDs and clock anchors are used for deduplication and temporal reasoning."),row(button("Save draft",()=>{draft=collect();raw.value=fmt(draft);show("Draft retained in this session.")}),button("New observation",()=>{resetDraft(emptySnapshot());render()}),button("Load example meeting",()=>{resetDraft(sample());render()}),button("Clone with new event ID",()=>{const x=collect();x.event_id="snapshot-"+uid();x.recording_id=x.event_id;resetDraft(x);render()}),button("Download JSON",()=>download("prism-snapshot.json",collect()))),grid(event,rec,time,offset,duration,quality,activity,place,scope,sensitivity),grid(ctx,signals,missing),grid(note,rawRef),N("h3","Structured claims"),claims,button("Add claim",()=>{if(cards.length>=20)throw Error("Maximum 20 claims");addClaim()}),rawDetails,row(button("Fields → JSON",()=>{draft=collect();raw.value=fmt(draft);rawDetails.open=true;show("JSON refreshed from editable fields.")}),button("Apply JSON → fields",()=>{const x=jsonObject(jsonField(raw,"Snapshot"),"Snapshot");if(x.user_id!==undefined&&x.user_id!==user)throw Error("Snapshot must belong to this persona");resetDraft(importedSnapshot(x));render()})));
- const importFile=inp("","file");importFile.accept=".json,application/json";importFile.onchange=async()=>{try{const f=importFile.files[0];if(!f)return;if(f.size>32768)throw Error("Maximum 32 KiB JSON");const x=jsonObject(JSON.parse(await f.text()),"Snapshot");if(x.user_id&&x.user_id!==user)throw Error("Wrong persona");resetDraft(importedSnapshot(x));render()}catch(e){show(e.message,true)}};
+ const importFile=inp("","file");importFile.accept=".json,application/json";importFile.onchange=async()=>{
+   const f=importFile.files[0];if(!f)return;const seq=generation,key=runKey;
+   // A partially loaded draft must not accept consent or be committed.
+   editor.inert=true;editor.setAttribute("aria-busy","true");show("Reading snapshot…");
+   try{if(f.size>32768)throw Error("Maximum 32 KiB JSON");const x=jsonObject(JSON.parse(await f.text()),"Snapshot");
+     if(seq!==generation||key!==runKey)return;
+     if(x.user_id&&x.user_id!==user)throw Error("Wrong persona");
+     resetDraft(importedSnapshot(x));await render();show("Snapshot imported. Review fields and give consent.");
+   }catch(e){if(seq===generation&&key===runKey)show(e.message,true)}
+   finally{editor.inert=false;editor.removeAttribute("aria-busy")}
+ };
  editor.append(field("Import JSON snapshot",importFile),N("h3","Retrieval and review settings"),grid(field("Question / retrieval query",question),field("Top K",k)),N("p","Leave the question blank for automatic retrieval. A pending decision uses the situation even if other facts were observed; otherwise structured claims guide retrieval. Enter a question only to override automatic retrieval."),candidates.wrap,consent.wrap,external.wrap,N("p","External AI is optional. The deterministic ledger remains authoritative."),row(button("Validate snapshot",async()=>{const seq=generation,key=runKey;const d=await api("/v1/workbench/validate","POST",payload());if(seq!==generation||key!==runKey)return;result(d);show("Snapshot validated; no memory written.")}),button("Commit & reason",async()=>{if(submitted)throw Error("Already submitted. Clone with a new event ID for new evidence.");const d=payload();if(!d.snapshot.consent)throw Error("Consent is required");const seq=generation,key=runKey;const wantsModel=d.allow_external;const r=await api("/v1/workbench/run","POST",{...d,allow_external:false},key);if(seq!==generation||key!==runKey)return;submitted=true;committedResult=r;adviceRequest=d.snapshot.consent_scope==="general"&&d.snapshot.sensitivity==="general"?{user_id:user,event_id:r.event_id,question:d.question,k:d.k,include_candidates:d.include_candidates}:null;result(r);show(r.ingested?"Saved and retrieved through the actual memory API.":"Duplicate event safely ignored.");if(wantsModel&&r.ingested&&adviceRequest)await requestAdvice()},true)));
 }
-function modelResult(m,assessment){const box=N("div"),name=providerName(m.provider||provider.provider);box.append(N("h3",name+" / model assistance"),N("p","Model: "+m.state+(m.model?" · "+m.model:"")));
+function modelResult(m,assessment,priorMemories=null){const box=N("div"),name=providerName(m.provider||provider.provider);box.append(N("h3",name+" / model assistance"),N("p","Model: "+m.state+(m.model?" · "+m.model:"")));
  const confidenceReason=m.decision_confidence_reason||assessment?.decision_confidence_reason||"Action confidence is not calibrated.";
  box.append(N("p","Decision confidence: N/A — "+confidenceReason));
  if(m.state==="pending"){box.append(status(m.detail));return box}
@@ -166,7 +177,7 @@ function modelResult(m,assessment){const box=N("div"),name=providerName(m.provid
          N("p","Supporting episodes: "+b.supporting_episodes+" · Contradicting episodes: "+b.contradicting_episodes),
          N("p","Memory ID: "+b.id),N("p","Applicability: "+(Object.keys(b.context||{}).length?fmt(b.context):"general")));
        const details=N("pre");
-       evidence.append(button("Inspect cited evidence",async()=>{details.textContent=fmt(await api("/v1/memories/"+encodeURIComponent(b.id)+"/why"))}),details);
+       evidence.append(button("Inspect cited evidence",async()=>{const prior=priorMemories?.find(x=>(x.reference||x.id)===b.id);details.textContent=fmt(prior?{basis:"pre_observation",memory:prior,evidence:prior.evidence_summary||[]}:priorMemories?{basis:"pre_observation",detail:"Historical evidence is unavailable; no current evidence substituted."}:await api("/v1/memories/"+encodeURIComponent(b.id)+"/why"))}),details);
        decision.append(evidence);
      }
    }else decision.append(N("p","No approved supporting memory was cited. Current observation signals may describe what happened, but do not establish a preference."));
@@ -179,7 +190,7 @@ function modelResult(m,assessment){const box=N("div"),name=providerName(m.provid
    if(assessment){box.append(N("h3","Local recommended next step"),N("p",assessment.recommended_next_step),N("h3","Local decision rationale"),N("p",assessment.decision_rationale))}
  }
  return box}
-function memoryCard(b){const e=N("div",undefined,"memory"),confidence=Number(b.assertion_confidence??b.confidence);e.append(N("h3",b.statement||b.predicate||b.reference),N("div",b.epistemic_status+" / "+b.approval_status,"tag"),N("div",Number.isFinite(confidence)?confidence.toFixed(3):"—","confidence"),N("p","Assertion confidence"+(b.asserted_polarity===-1?" · negative assertion":"")),N("p","ID: "+(b.reference||b.id)),N("p",Object.keys(b.context_scope||{}).length?"Applicability: "+fmt(b.context_scope):"Applicability: general (no conditional context learned)"));const out=N("pre");e.append(button("Why? / evidence",async()=>{out.textContent=fmt(await api("/v1/memories/"+encodeURIComponent(b.reference||b.id)+"/why"))}),out);return e}
+function memoryCard(b,basis=null){const e=N("div",undefined,"memory"),confidence=Number(b.assertion_confidence??b.confidence);e.append(N("h3",b.statement||b.predicate||b.reference),N("div",b.epistemic_status+" / "+b.approval_status,"tag"),N("div",Number.isFinite(confidence)?confidence.toFixed(3):"—","confidence"),N("p","Assertion confidence"+(b.asserted_polarity===-1?" · negative assertion":"")),N("p","ID: "+(b.reference||b.id)),N("p",Object.keys(b.context_scope||{}).length?"Applicability: "+fmt(b.context_scope):"Applicability: general (no conditional context learned)"));const out=N("pre");e.append(button("Why? / evidence",async()=>{out.textContent=fmt(basis?{basis,memory:b,evidence:b.evidence_summary||[]}:await api("/v1/memories/"+encodeURIComponent(b.reference||b.id)+"/why"))}),out);return e}
 function messagePage(s){
  const text=area("I prefer tea in the morning.",4),claims=area(fmt([{predicate:"morning_drink",value:"tea",memory_type:"preference",quote:"I prefer tea in the morning."}]),10),consent=check("I consent to storing this synthetic statement."),external=check("Send synthetic statement to "+providerName()+" for draft extraction."),scope=select(["general","private"],"general"),sens=select(["general","private","sensitive"],"general"),when=inp(new Date().toISOString()),out=N("pre");external.input.disabled=!provider.enabled;
  let id="statement-"+uid(),key=uid(),done=false;

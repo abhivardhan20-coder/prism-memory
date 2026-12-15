@@ -679,3 +679,23 @@ def test_prior_approval_override_and_erasure_safety():
         store.erase("demo-persona",belief)
         assert store.prior_observation_view("demo-persona","current",["general"],["general"]) is None
     finally:store.close()
+
+
+def test_overlapping_recording_window_is_not_new_independent_episode(client):
+    # Insert a later window first, then an earlier adjacent window. Regrouping
+    # may change projection IDs, but both windows describe one episode.
+    kwargs={"recording_id":"single-recording","recording_start":"2026-12-12T10:00:00Z",
+            "duration_s":30,"unavailable":{},"signals":{},"quality":1,
+            "claims":[{"predicate":"study_habit","value":"yes","source_class":"user_action","quality":1}]}
+    a=snapshot(event_id="window-later",media_start_s=30,**kwargs)
+    b=snapshot(event_id="window-earlier",media_start_s=0,**kwargs)
+    first=client.post("/v1/workbench/run",headers=h(key="window-later"),json={"snapshot":a,"include_candidates":True})
+    assert first.status_code==200,first.text
+    assert first.json()["observation_memories"][0]["new_independent_evidence_count"]==1
+    second=client.post("/v1/workbench/run",headers=h(key="window-earlier"),json={"snapshot":b,"include_candidates":True})
+    assert second.status_code==200,second.text
+    j=second.json()
+    assert len(j["context"]["memories"])==1
+    assert len(j["observation_memories"])==1
+    assert j["observation_memories"][0]["new_independent_evidence_count"]==0
+    assert j["observation_memories"][0]["assertion_confidence"]==pytest.approx(j["context"]["memories"][0]["assertion_confidence"])
