@@ -77,8 +77,10 @@ def retrieve(store,p,q,*,strict=False,predicates=None,source_event_id=None,situa
             if (datetime.now(timezone.utc)-datetime.fromisoformat(b['valid_from'])).total_seconds()>7200:continue
         if b['epistemic_status']=='active' and b['approval_status']=='approved' or q.include_candidates and p.owner and b['epistemic_status'] in ('candidate','contested') and b['approval_status']!='rejected':
             if ctx and any(k in ctx and ctx[k]!=v for k,v in b['context_scope'].items()):continue
-            # Automatic situation advice must never apply a conditional memory when its condition is unknown.
-            if situation_terms is not None and any(ctx.get(k)!=v for k,v in b['context_scope'].items()):continue
+            # Workbench decision retrieval (automatic or explicit query) requires
+            # every condition to match. Historical/exploratory legacy retrieval
+            # and the current-event receipt retain their original behavior.
+            if strict and source_event_id is None and any(ctx.get(k)!=v for k,v in b['context_scope'].items()):continue
             allowed.append(b)
     # Keep authorization and lifecycle filtering above all relevance filters.
     visible={b['id']:b for b in allowed}

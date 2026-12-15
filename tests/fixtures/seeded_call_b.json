@@ -1,0 +1,32 @@
+{
+  "event_id": "test-seeded-call-b-979b7a744df8",
+  "user_id": "demo-persona",
+  "recording_id": "test-seeded-call-b-979b7a744df8",
+  "recording_start": "2027-01-03T10:00:00+05:30",
+  "media_start_s": 0,
+  "duration_s": 30,
+  "activity": "meeting",
+  "place": "office",
+  "context": {
+    "counterpart": "contact:b",
+    "call_urgency": "non_urgent",
+    "call_state": "ringing"
+  },
+  "signals": {
+    "incoming_call": true,
+    "caller_reference": "contact:b",
+    "call_status": "ringing",
+    "urgency": "non_urgent",
+    "calendar_status": "in_meeting",
+    "call_outcome": null
+  },
+  "unavailable": {},
+  "quality": 0.95,
+  "claims": [],
+  "text": "Synthetic scenario: during an office meeting, a non-urgent call from contact:b is ringing. The persona has not accepted or declined the call. This is a decision test against previously learned memories, not evidence of a new preference.",
+  "raw_reference": null,
+  "consent_scope": "general",
+  "sensitivity": "general",
+  "consent": false,
+  "channel": "perception"
+}

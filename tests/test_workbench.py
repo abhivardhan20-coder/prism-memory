@@ -473,11 +473,10 @@ def test_seeded_incoming_call_auto_retrieval_without_claims(monkeypatch,caller,e
             "recommend_action", "Review whether to accept or defer the call.", "The applicable call preferences support reviewing the situation."),
             "openai/gpt-oss-20b","openai/gpt-oss-20b",1)
     monkeypatch.setattr(wb,"groq_json",controlled)
-    o=snapshot(event_id="incoming-"+caller,recording_id="incoming-"+caller,
-        recording_start="2027-01-03T10:00:00+05:30",claims=[],unavailable={},
-        context={"counterpart":caller,"call_urgency":"non_urgent","call_state":"ringing"},
-        signals={"incoming_call":True,"caller_reference":caller,"call_status":"ringing",
-                 "urgency":"non_urgent","calendar_status":"in_meeting","call_outcome":None})
+    # Replay the exact downloadable owner test files, not just a similar fixture.
+    from pathlib import Path
+    o=json.loads((Path(__file__).parent/"fixtures"/("seeded_call_"+caller[-1]+".json")).read_text())
+    o["consent"]=True
     with TestClient(create_render_app()) as c:
         headers=h(token,"incoming-"+caller)
         before=c.get("/v1/beliefs",headers=headers).json()["memories"]
@@ -531,3 +530,68 @@ def test_generic_claim_free_activity_retrieves_prior_not_unrelated(client):
               activity="studying",place="library",signals={},unavailable={})})
     assert response.status_code==200,response.text
     assert {x["predicate"] for x in response.json()["context"]["memories"]}=={"studies_in_quiet_library"}
+
+
+def test_pending_call_prioritizes_decision_topic_over_unrelated_claims(client):
+    from prism_memory.ingest.worklet1_adapter import adapt
+    o=adapt(snapshot(context={"counterpart":" contact:a ","call_state":"RINGING"},
+        signals={"call_status":"Ringing","caller_reference":"contact:a","call_outcome":None},
+        unavailable={},claims=[{"predicate":"room_lighting","value":"on","source_class":"sensor_context"}]))
+    question,mode,predicates,anchors,context,safe=wb.snapshot_query(o,"")
+    assert mode=="situation" and predicates is None and anchors=={"call"}
+    assert safe["decision_pending"] is True and context["counterpart"]=="contact:a"
+    assert "room_lighting" not in question
+
+def test_terminal_outcome_does_not_become_pending_decision(client):
+    from prism_memory.ingest.worklet1_adapter import adapt
+    o=adapt(snapshot(claims=[],unavailable={},context={"call_state":"ringing"},
+        signals={"incoming_call":True,"call_outcome":"declined"}))
+    question,mode,predicates,anchors,context,safe=wb.snapshot_query(o,"")
+    assert mode=="situation" and safe["decision_pending"] is False
+    assert safe["observed_signals"]["call_status_conflict"] is True
+
+@pytest.mark.parametrize("context,signals",[
+    ({},{"incoming_call":True}),
+    ({"counterpart":"contact:a"},{"incoming_call":True,"caller_reference":"contact:b"}),
+    ({"counterpart":"Unknown"},{"incoming_call":True,"caller_reference":"unverified person"}),
+])
+def test_custom_snapshot_query_cannot_apply_unknown_contact(monkeypatch,context,signals):
+    from prism_memory.render_host import create_render_app
+    token="test-owner-token-"+("y"*40)
+    monkeypatch.setenv("PRISM_DEMO_TOKEN",token)
+    monkeypatch.setenv("PRISM_MODEL_PROVIDER","groq")
+    monkeypatch.setenv("PRISM_GROQ_ENABLED","true")
+    monkeypatch.setenv("GROQ_API_KEY","controlled-test-not-a-real-key")
+    seen=[]
+    def controlled(instruction,data,schema):
+        seen.append(data)
+        return model_advice("Only general meeting evidence", [x["id"] for x in data["memories"]],
+                            "request_clarification", "Ask who is calling.", "The contact-specific preference requires a known caller.")
+    monkeypatch.setattr(wb,"groq_json",controlled)
+    with TestClient(create_render_app()) as c:
+        o=snapshot(event_id="unknown-caller",recording_id="unknown-caller",claims=[],unavailable={},context=context,signals=signals)
+        j=c.post("/v1/workbench/run",headers=h(token,"unknown-caller"),
+                 json={"snapshot":o,"question":"decline_meeting_calls accept_calls_from_contact","allow_external":True}).json()
+        assert j["query"]["mode"]=="custom"
+        assert {x["predicate"] for x in j["context"]["memories"]}=={"decline_meeting_calls"}
+        assert {x["predicate"] for x in seen[0]["memories"]}=={"decline_meeting_calls"}
+        assert "counterpart" not in seen[0]["situation"]
+        assert "caller_reference" not in seen[0]["situation"].get("observed_signals",{})
+        assert j["model_assistance"]["state"]=="completed"
+
+@pytest.mark.parametrize("status,action,expected",[
+    ("insufficient_evidence","request_clarification","Defer the decision"),
+    ("request_clarification","Clarification needed","Ask the user"),
+])
+def test_action_status_label_is_normalized_and_attributed(client,monkeypatch,status,action,expected):
+    monkeypatch.setattr(wb,"gemini_json",lambda *a:model_advice(status=status,action=action))
+    r=client.post("/v1/workbench/reason",json={"user_id":"demo-persona","question":"meeting","allow_external":True},headers=h())
+    m=r.json()["model_assistance"]
+    assert m["state"]=="completed" and m["action_source"]=="server_safe_clarification"
+    assert m["output"]["recommended_action"].startswith(expected)
+
+def test_negative_assertion_summary_uses_assertion_confidence():
+    b={"statement":"accept_calls_from_contact: not yes","status":"active","approval_status":"approved",
+       "confidence":0.13,"assertion_confidence":0.87,"evidence_summary":[{}],"reference":"negative"}
+    a=wb.local_assessment({"memories":[b],"conflicts":[]})
+    assert "assertion confidence 0.870" in a["summary"]

@@ -132,6 +132,19 @@ def main():
             expect(page.get_by_text("Query: incoming call",exact=False)).to_be_visible()
             expect(page.get_by_role("heading",name="decline_meeting_calls: yes")).to_be_visible()
             expect(page.get_by_role("heading",name="accept_calls_from_contact: yes")).to_be_visible()
+            expect(page.get_by_role("heading",name="Detected situation")).to_be_visible()
+            expect(page.get_by_role("heading",name="Why Groq recommends this")).to_be_visible(timeout=15000)
+            # Run Contact B with an empty query, and verify the negative assertion.
+            call["event_id"]="browser-call-b";call["recording_id"]="browser-call-b"
+            call["context"]["counterpart"]="contact:b";call["signals"]["caller_reference"]="contact:b"
+            page.get_by_label("Import JSON snapshot").set_input_files({"name":"call-b.json","mimeType":"application/json","buffer":json.dumps(call).encode()})
+            expect(page.get_by_label("Question / retrieval query")).to_have_value("")
+            page.get_by_label("I consent to storing this synthetic observation.").check()
+            page.get_by_label("Allow Groq to process",exact=False).check()
+            page.get_by_role("button",name="Commit & reason").click()
+            expect(page.get_by_role("heading",name="accept_calls_from_contact: not yes")).to_be_visible(timeout=15000)
+            expect(page.get_by_role("heading",name="accept_calls_from_contact: yes")).to_have_count(0)
+            expect(page.get_by_text("Assertion confidence · negative assertion",exact=True)).to_be_visible()
             expect(page.get_by_role("heading",name="Why Groq recommends this")).to_be_visible(timeout=15000)
             page.get_by_role("button",name="Disconnect").click()
             expect(page.get_by_role("heading",name="Connect to begin")).to_be_visible()

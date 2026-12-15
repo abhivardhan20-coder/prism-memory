@@ -441,7 +441,7 @@ def local_assessment(context):
         summary = "No eligible relevant memory was found. More evidence or a different question is needed."
     else:
         summary = " ".join(
-            f'{b["statement"]} ({b["status"]}/{b["approval_status"]}; confidence {b["confidence"]:.3f}; '
+            f'{b["statement"]} ({b["status"]}/{b["approval_status"]}; assertion confidence {b.get("assertion_confidence", b["confidence"]):.3f}; '
             f'{len(b["evidence_summary"])} evidence item(s)).'
             for b in memories
         )
@@ -468,8 +468,10 @@ def advisory(p, question, context, allow_external, situation=None):
     # candidate memory, private scope or other users' data. Provider output has no write access.
     if p.user_id != "demo-persona" or not p.owner:
         raise HTTPException(403, "External assistance is limited to the synthetic demo owner")
+    situation = situation or {}
     allowed = [b for b in context["memories"] if b["approval_status"] == "approved"
-               and b["status"] == "active" and b["scope"] == "general" and b["sensitivity"] == "general"]
+               and b["status"] == "active" and b["scope"] == "general" and b["sensitivity"] == "general"
+               and all(situation.get(k) == v for k,v in b["context_scope"].items())]
     selected = [{"id":b["reference"],"statement":b["statement"],"confidence":b["confidence"],
                  "assertion_confidence":b.get("assertion_confidence", b["confidence"]),
                  "context":b["context_scope"],"predicate":b["predicate"],"value":b["value"],
@@ -485,7 +487,10 @@ def advisory(p, question, context, allow_external, situation=None):
             "The recommended_action must be a plain-language specific suggested next step, not a status identifier or a claim of execution. "
             "A pending decision without new structured claims can still use existing approved memories. "
             "Use the supplied caller, activity, urgency and other situation fields; do not treat the current event as evidence that an action has already occurred. "
-            "When general and more specific memories point in different directions, acknowledge the tension, and do not assume a specific rule overrides a general preference unless the evidence supports that priority. "
+            "When general and more specific memories point in different directions, acknowledge the tension, cite both relevant memories, and do not assume a specific rule overrides a general preference unless the evidence supports that priority. "
+            "The asserted_polarity indicates whether a memory asserts or negates its predicate; assertion_confidence is confidence in that assertion, whereas confidence is the positive-predicate probability. "
+            "Never interpret a negative assertion with high assertion_confidence as weak evidence. "
+            "If caller_identity_conflict or call_status_conflict is present, identify the ambiguity and ask for clarification rather than assuming the missing fact. "
             "In reasoning, give a concise public explanation of WHY that action fits the current question and situation, "
             "which supplied memory evidence supports it, and why uncertainty or conflicting evidence may change the decision. "
             "Use cited_memory_ids to cite only supplied approved memory IDs; do not invent facts, IDs, or confidence. "
@@ -502,10 +507,21 @@ def advisory(p, question, context, allow_external, situation=None):
             raise ValueError("Unverified reference")
         if advice.decision_status == "recommend_action" and not cited:
             raise ValueError("Recommendation lacks approved supporting memory")
+        action = advice.recommended_action
+        action_source = "model"
+        token = re.sub(r"[^a-z0-9]+", "_", action.casefold()).strip("_")
+        if token in {"recommend_action","request_clarification","insufficient_evidence","clarification_needed","no_evidence","abstain"}:
+            if advice.decision_status == "recommend_action":
+                raise ValueError("Recommendation is a status label rather than a concrete action")
+            action = ("Ask the user to clarify the missing information before deciding."
+                      if advice.decision_status == "request_clarification"
+                      else "Defer the decision until relevant evidence or user clarification is available.")
+            action_source = "server_safe_clarification"
         # Return only server-selected evidence metadata; never trust model-provided confidence or authority.
         return {"state":"completed","provider":active_model_status()["provider"],**provider_metadata(out),
                 "advisory_only":True,"authorization":AUTHORIZATION,"requires_action_approval":True,
-                "output":{**advice.model_dump(),"cited_memory_ids":cited},
+                "action_source":action_source,
+                "output":{**advice.model_dump(),"recommended_action":action,"cited_memory_ids":cited},
                 "supporting_memories":[by_id[mid] for mid in cited]}
     except HTTPException as e:
         return {"state":"unavailable","provider":active_model_status()["provider"],"model":active_model_status()["model"],"http_status":e.status_code,"detail":e.detail}
@@ -521,30 +537,53 @@ _SITUATION_SIGNALS = ("incoming_call","caller_reference","call_status","urgency"
                       "calendar_status","call_outcome","device_focus_mode",
                       "phone_notifications","location_type","study_material")
 
+_UNKNOWN_CONTEXT = {"unknown","none","null","unspecified","unavailable","n/a",""}
+_PENDING_CALL = {"ringing","incoming","unanswered","pending"}
+_TERMINAL_CALL = {"accepted","answered","declined","rejected","missed","ended","completed","cancelled","canceled","disconnected"}
+
+def _state_token(value):
+    return re.sub(r"[\s-]+","_",value.strip().casefold()) if isinstance(value,str) else ""
+
+def _contact_reference(value):
+    if isinstance(value,str):
+        value=value.strip()
+        if re.fullmatch(r"contact:[A-Za-z0-9_-]{1,64}",value):
+            return value
+    return None
+
 def snapshot_situation(o):
-    context={k:v for k,v in o.context.items() if isinstance(v,str) and v.strip() and v.casefold()!="unknown"}
-    context.update(place=o.place,activity=o.activity)
+    context={k:v.strip() for k,v in o.context.items()
+             if isinstance(v,str) and len(v)<=160 and v.strip().casefold() not in _UNKNOWN_CONTEXT}
+    context.update(place=o.place.strip()[:160],activity=o.activity.strip()[:160])
     signals={}
     for key in _SITUATION_SIGNALS:
         v=o.signals.get(key)
         if key not in o.unavailable and isinstance(v,(str,bool,int,float)) and (not isinstance(v,str) or (v.strip() and len(v)<=160)):
-            signals[key]=v
-    # Use a recognized contact reference; never apply a conflicting caller identity.
-    caller=signals.get("caller_reference")
-    known=context.get("counterpart")
-    if isinstance(caller,str) and re.fullmatch(r"contact:[A-Za-z0-9_-]{1,64}",caller):
-        if known and known!=caller:
-            context.pop("counterpart",None)
-            signals.pop("caller_reference",None)
-            signals["caller_identity_conflict"]=True
-        elif not known:
-            context["counterpart"]=caller
-    safe={k:context[k][:160] for k in ("activity","place",*_SITUATION_CONTEXT) if isinstance(context.get(k),str)}
+            signals[key]=v.strip() if isinstance(v,str) else v
+    # Resolve only recognized references; never export an arbitrary caller name.
+    known=_contact_reference(context.pop("counterpart",None))
+    caller=_contact_reference(signals.pop("caller_reference",None))
+    if known and caller and known!=caller:
+        signals["caller_identity_conflict"]=True
+    elif known or caller:
+        context["counterpart"]=known or caller
+        if caller:
+            signals["caller_reference"]=caller
+    status_tokens={_state_token(signals.get("call_status")), _state_token(context.get("call_state"))}
+    outcome=_state_token(signals.get("call_outcome"))
+    incoming=signals.get("incoming_call") is True or _state_token(signals.get("incoming_call"))=="true"
+    pending_signal=incoming or bool(status_tokens & _PENDING_CALL)
+    terminal_signal=bool(status_tokens & _TERMINAL_CALL)
+    outcome_known=bool(outcome and outcome not in _UNKNOWN_CONTEXT and outcome not in _PENDING_CALL)
+    if pending_signal and (terminal_signal or outcome_known):
+        signals["call_status_conflict"]=True
+    call_event=pending_signal or terminal_signal or outcome_known
+    safe={k:context[k] for k in ("activity","place",*_SITUATION_CONTEXT) if isinstance(context.get(k),str)}
     if signals:
         safe["observed_signals"]=signals
-    # No observed outcome is not a negative or positive claim.
-    if signals.get("incoming_call") is True and o.signals.get("call_outcome") is None:
-        safe["decision_pending"]=True
+    if call_event:
+        safe["call_event"]=True
+        safe["decision_pending"]=pending_signal and not terminal_signal and not outcome_known
     return context,safe
 
 def snapshot_query(o, custom):
@@ -552,15 +591,13 @@ def snapshot_query(o, custom):
     predicates={c.predicate for c in o.claims}
     if custom:
         return custom,"custom",None,None,situation,safe
-    if predicates:
+    # A pending decision can coexist with unrelated observed facts. Keep those
+    # claims in the write receipt but retrieve decision-topic memories for advice.
+    if predicates and not safe.get("decision_pending"):
         return " ".join(sorted(predicates)),"snapshot",predicates,None,situation,safe
     signals=safe.get("observed_signals",{})
-    # Infer topic from available structured fields, not from the demo's predicate names.
-    # A ringing call is a decision situation; its outcome is deliberately unknown.
-    call_event=(signals.get("incoming_call") is True or
-                signals.get("call_status") in ("ringing","incoming") or
-                situation.get("call_state") in ("ringing","incoming"))
-    ignored={"unknown","none","null","unspecified"}
+    call_event=safe.get("call_event",False)
+    ignored={"unknown","none","null","unspecified","unavailable","n/a"}
     activity=str(situation.get("activity",""))
     anchors={"call"} if call_event else set(workbench_terms(activity))-ignored
     if not anchors and not call_event:
@@ -569,7 +606,7 @@ def snapshot_query(o, custom):
         anchors=set(workbench_terms(situation.get("place","")))-ignored
     # Keep the query concise and human readable. Context labels enrich retrieval;
     # only topic anchors qualify a memory in the automatic situation mode.
-    parts=["incoming call"] if call_event else []
+    parts=[("incoming call" if safe.get("decision_pending") else "call observation")] if call_event else []
     for key in ("activity","place","counterpart","call_urgency","call_state","task","study_mode"):
         v=safe.get(key)
         if isinstance(v,str) and v.strip() and v.casefold() not in ignored:
@@ -578,7 +615,8 @@ def snapshot_query(o, custom):
         for key in ("call_status","urgency","calendar_status"):
             if key in signals:
                 parts.append(key+": "+str(signals[key]))
-    question=("; ".join(parts)+". What advisory next step fits the existing memories?") if anchors and parts else ""
+    question=("; ".join(parts)+(". What advisory next step fits the existing memories?")+
+              (" No call outcome has been observed." if safe.get("decision_pending") else "")) if anchors and parts else ""
     return question[:1500],"situation",None,anchors,situation,safe
 
 def snapshot_advice(p, o, question, context, allow_external, safe_situation=None):
